@@ -31,7 +31,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-import { ComponentType, ChangeEvent, memo, useState, useMemo, useRef, useCallback } from "react";
+import { ComponentType, ChangeEvent, memo, useState, useMemo, useEffect } from "react";
 import { addDays, startOfToday, addMonths } from "date-fns";
 import { curveCatmullRom, line } from "d3-shape";
 import {
@@ -43,14 +43,14 @@ import { seriesColor } from "../../util/chart-colors.js";
 import { rawMaterialQueues } from "../../cell-status/names.js";
 import { selectedAnalysisPeriod } from "../../network/load-specific-month.js";
 import { last30BufferEntries, specificMonthBufferEntries } from "../../cell-status/buffers.js";
-import { Box, ToggleButton, Slider, Typography, debounce } from "@mui/material";
+import { Box, ToggleButton, Slider, Typography } from "@mui/material";
 import { useSetTitle } from "../routes.js";
 import { useAtomValue } from "jotai";
 import { HashSet, LazySeq } from "@seedtactics/immutable-collections";
 import { scaleLinear, scaleTime } from "d3-scale";
 import { AxisBottom, AxisLeft, ChartGrid } from "../AxisAndGrid.js";
 import { useResizeDetector } from "react-resize-detector";
-import { animated, useSpring } from "@react-spring/web";
+import { animated, useSpringValue } from "@react-spring/web";
 import { interpolatePath } from "d3-interpolate-path";
 
 const AnimatedPath = memo(function AnimatedPath({
@@ -70,29 +70,28 @@ const AnimatedPath = memo(function AnimatedPath({
       .x((p) => xScale(p.x))
       .y((p) => yScale(p.y))(series.points) ?? "";
 
-  // don't update in quick succession
-  const previous = useRef(d);
-  // oxlint-disable-next-line react/exhaustive-deps
-  const setPrevious = useCallback(
-    debounce((val: string) => {
-      previous.current = val;
-    }, 50),
-    [],
-  );
+  const path = useSpringValue(d);
+  const progress = useSpringValue(0);
+  useEffect(() => {
+    // Start from the displayed path so a new update can interrupt an in-flight animation.
+    const from = path.get();
+    if (from === d) return;
 
-  const interpolate = interpolatePath(previous.current, d);
-  setPrevious(d);
-
-  const { t } = useSpring({
-    from: { t: 0 },
-    to: { t: 1 },
-    reset: true,
-    delay: 0,
-  });
+    const interpolate = interpolatePath(from, d);
+    void progress.start({
+      from: 0,
+      to: 1,
+      reset: true,
+      onChange: ({ value }) => path.set(interpolate(value)),
+    });
+    return () => {
+      progress.stop();
+    };
+  }, [d, path, progress]);
 
   return (
     <animated.path
-      d={t.to(interpolate)}
+      d={path}
       stroke={color}
       strokeWidth={2}
       strokeLinecap="round"
