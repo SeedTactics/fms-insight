@@ -175,7 +175,18 @@ export const MoveMaterialArrowContainer = memo(function MoveMaterialArrowContain
         ref: RefObject<HTMLDivElement | null> | null,
       ) {
         if (kind && ref) {
-          setNodes((ns) => ns.set(id, { ...kind, elem: ref }));
+          setNodes((ns) => {
+            const existing = ns.get(id);
+            if (existing?.elem === ref) {
+              const existingProps = memoPropsForNodeKind(existing);
+              if (
+                memoPropsForNodeKind(kind).every((prop, i) => Object.is(prop, existingProps[i]))
+              ) {
+                return ns;
+              }
+            }
+            return ns.set(id, { ...kind, elem: ref });
+          });
         } else {
           setNodes((currentNodes) => currentNodes.delete(id));
         }
@@ -229,14 +240,15 @@ export function useMoveMaterialArrowRef(
     throw new Error("useMoveMaterialArrowRef must be used within a MoveMaterialArrowContainer");
   }
   const ref = useRef<HTMLDivElement | null>(null);
+  const id = uniqueIdForNodeKind(kind);
   useEffect(() => {
-    const id = uniqueIdForNodeKind(kind);
-    ctx.registerNode(id, kind, ref);
     return () => {
       ctx.registerNode(id, null, null);
     };
-    // oxlint-disable-next-line react/exhaustive-deps
-  }, [ctx, ...memoPropsForNodeKind(kind)]);
+  }, [ctx, id]);
+  useEffect(() => {
+    ctx.registerNode(id, kind, ref);
+  }, [ctx, id, kind]);
   return ref;
 }
 
