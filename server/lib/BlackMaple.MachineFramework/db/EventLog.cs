@@ -2473,7 +2473,7 @@ namespace BlackMaple.MachineFramework
             )
           )
           .ToImmutableList(),
-        AdditionalData = face.AdditionalData.SetItem(
+        AdditionalData = (face.AdditionalData ?? ImmutableDictionary<string, string>.Empty).SetItem(
           MaterialToLoadOntoFace.UnidentifiedMaterialKey,
           "1"
         ),

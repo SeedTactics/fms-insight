@@ -42,6 +42,13 @@ public sealed partial class MazakAcquisitionSpec
     var schedule = data.Schedules.Single(s => s.Id == assignment.ScheduleID);
     var unique = MazakPart.ParseCommentInfo(schedule.Comment).Unique;
     var job = jobs.Jobs.Single(j => j.UniqueStr == unique);
+    long? watchedMaterial = null;
+    var queueAlarm = new CurrentStatusAlarm
+    {
+      Code = "material-awaiting-check",
+      Message = "Material in castings awaits inspection.",
+      Impact = AlarmImpact.Informational,
+    };
     var configuration = new MazakConfig
     {
       DBType = MazakDbType.MazakSmooth,
@@ -52,6 +59,10 @@ public sealed partial class MazakAcquisitionSpec
       ResolveLoadUnloadTransaction = requireResolution
         ? (_, _) => new MazakLoadUnloadResolution.UnableToResolve("No verified source")
         : null,
+      AdjustCurrentStatus = (repo, status) =>
+        watchedMaterial is long id && repo.IsMaterialInQueue(id)
+          ? status.AddAlarm(queueAlarm)
+          : status,
     };
     var settings = new FMSSettings { QuarantineQueue = "quarantine" };
     settings.Queues["castings"] = new QueueInfo();
@@ -163,7 +174,7 @@ public sealed partial class MazakAcquisitionSpec
           .ToImmutableList(),
         PalletPositions = data
           .PalletPositions.Append(
-            new MazakPalletPositionRow { PalletNumber = laterPallet, PalletPosition = "S025" }
+            new MazakPalletPositionRow { PalletNumber = laterPallet, PalletPosition = "M013" }
           )
           .ToImmutableList(),
       };
@@ -177,7 +188,7 @@ public sealed partial class MazakAcquisitionSpec
     };
     using var synchronization = new MazakSync(cell.Native, settings, configuration, cell.Clock);
     var acquired = synchronization.AcquireCellState("");
-    var receipt = synchronization.ReconcileCellState(cell.Repository, acquired);
+    var receipt = synchronization.ReconcileCellState(cell.Repository, acquired, "WestMachines");
     var state = receipt.State;
     await Assert.That(state.PalletWithUnprocessedUnloads).IsEqualTo(pallet);
     await Assert.That(state.StoppedBecauseRecentLogEvent).IsTrue();
@@ -192,6 +203,7 @@ public sealed partial class MazakAcquisitionSpec
     }
     if (groupHasBoundary)
     {
+      await Assert.That(state.CurrentStatus.Alarms).DoesNotContain(queueAlarm.Message);
       var blocked = state.BlockedLoadResolution!;
       await Assert.That(blocked.Controller).IsEqualTo("west");
       await Assert.That(blocked.LoadStation).IsEqualTo(21);
@@ -201,6 +213,9 @@ public sealed partial class MazakAcquisitionSpec
         .IsEquivalentTo([pending.ForeignID, pendingLoad.ForeignID]);
       await Assert.That(blocked.Reason).IsEqualTo("No verified source");
       await Assert.That(receipt.CommittedLogWatermark).IsEmpty();
+      await Assert
+        .That(state.CurrentStatus.Pallets[laterInsightPallet].CurrentPalletLocation.StationGroup)
+        .IsEqualTo("WestMachines");
       await Assert
         .That(
           state
@@ -214,6 +229,7 @@ public sealed partial class MazakAcquisitionSpec
     // the incomplete batch must not revive the former pallet identity or process its events.
     cell.Repository.RecordRemoveMaterialFromAllQueues(raw, 0);
     var replacement = QueueRaw();
+    watchedMaterial = groupHasBoundary ? replacement : null;
     var correctedHistory = cell.Repository.GetRecentLog(0).ToImmutableList();
     cell.Native.ClearReceivedCalls();
     var rebuilt = synchronization.RebuildCurrentStatus(cell.Repository, state);
@@ -229,6 +245,19 @@ public sealed partial class MazakAcquisitionSpec
       await Assert.That(alarm.Message).Contains("west");
       await Assert.That(alarm.Message).Contains(pendingLoad.ForeignID);
       await Assert.That(alarm.Message).Contains("No verified source");
+      await Assert
+        .That(rebuilt.Pallets[laterInsightPallet].CurrentPalletLocation.StationGroup)
+        .IsEqualTo("WestMachines");
+      var overridden = synchronization.RebuildCurrentStatus(
+        cell.Repository,
+        state,
+        "OtherMachines"
+      );
+      await Assert
+        .That(overridden.Pallets[laterInsightPallet].CurrentPalletLocation.StationGroup)
+        .IsEqualTo("OtherMachines");
+      await Assert.That(rebuilt.AlarmDetails).Contains(queueAlarm);
+      await Assert.That(rebuilt.Alarms).Contains(queueAlarm.Message);
     }
     await Assert
       .That(rebuilt.TimeOfCurrentStatusUTC)
@@ -236,11 +265,25 @@ public sealed partial class MazakAcquisitionSpec
     await Assert.That(cell.Repository.GetRecentLog(0)).IsEquivalentTo(correctedHistory);
     await Assert.That(cell.Native.ReceivedCalls()).IsEmpty();
 
-    var replayed = synchronization.ReconcileCellState(cell.Repository, acquired);
+    var replayed = synchronization.ReconcileCellState(cell.Repository, acquired, "WestMachines");
     await Assert.That(replayed.State.PalletWithUnprocessedUnloads).IsEqualTo(pallet);
     await Assert.That(replayed.State.CurrentStatus.Material).IsEquivalentTo(rebuilt.Material);
     await Assert.That(replayed.CommittedLogWatermark).IsEqualTo(receipt.CommittedLogWatermark);
     await Assert.That(cell.Repository.GetRecentLog(0)).IsEquivalentTo(correctedHistory);
     await Assert.That(cell.Native.ReceivedCalls()).IsEmpty();
+
+    if (groupHasBoundary)
+    {
+      await Assert.That(replayed.State.CurrentStatus.AlarmDetails).Contains(queueAlarm);
+      cell.Repository.RecordRemoveMaterialFromAllQueues(replacement, 0);
+      var cleared = synchronization.RebuildCurrentStatus(cell.Repository, replayed.State);
+      var blockedAlarm = rebuilt.AlarmDetails!.Single(a =>
+        a.Code == "mazak-load-resolution-blocked"
+      );
+      await Assert.That(cleared.AlarmDetails).Contains(blockedAlarm);
+      await Assert.That(cleared.Alarms).Contains(blockedAlarm.Message);
+      await Assert.That(cleared.AlarmDetails).DoesNotContain(queueAlarm);
+      await Assert.That(cleared.Alarms).DoesNotContain(queueAlarm.Message);
+    }
   }
 }

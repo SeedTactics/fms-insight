@@ -344,6 +344,12 @@ public sealed partial class MazakAcquisitionSpec
         recovered.CurrentStatus.AlarmDetails?.Any(a => a.Code == "mazak-tools-unavailable") == true
       )
       .IsFalse();
+    var rebuilt = cell.Sync.RebuildCurrentStatus(cell.Repository, failed);
+    var toolAlarm = failed.CurrentStatus.AlarmDetails!.Single(a =>
+      a.Code == "mazak-tools-unavailable"
+    );
+    await Assert.That(rebuilt.AlarmDetails).Contains(toolAlarm);
+    await Assert.That(rebuilt.Alarms).Contains(toolAlarm.Message);
     await Assert
       .That(cell.Repository.GetRecentLog(0).Count(e => e.LogType == LogType.MachineCycle))
       .IsEqualTo(2);

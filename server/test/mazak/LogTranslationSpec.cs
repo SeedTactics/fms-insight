@@ -40,6 +40,8 @@ using System.Threading.Tasks;
 using BlackMaple.FMSInsight.Tests;
 using BlackMaple.MachineFramework;
 using MazakMachineInterface;
+using NSubstitute;
+using NSubstitute.ExceptionExtensions;
 using Shouldly;
 using WireMock.RequestBuilders;
 using WireMock.ResponseBuilders;
@@ -1910,6 +1912,98 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
         await Assert.That(jobLog.GetMaterialDetails(queued + 1)).IsNull();
         await Assert.That(jobLog.MaxForeignIDInRange("LG", "LH")).IsEmpty();
       }
+    }
+
+    [Test]
+    public async Task MazakLogSubscriberFailureDoesNotBlockLaterCsvs()
+    {
+      AddTestJob("owned-job", "owned-part", [Process()]);
+      var material = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      var time = DateTime.UtcNow.AddHours(-1);
+      var load = LoadEndEvent(time, "owned-part") with { ForeignID = "LG002" };
+      var later = FollowingEvent(time);
+      mazakCfg = mazakCfg with
+      {
+        LoadStationsRequiringResolution = [1],
+        ResolveLoadUnloadTransaction = (_, _) => ExactLoad(load.ForeignID, material),
+      };
+      var native = Substitute.For<IMazakDB>();
+      native.LoadAllDataAndLogs("").Returns(mazakData with { Pallets = [], Logs = [load, later] });
+      using var synchronization = new MazakSync(native, settings, mazakCfg);
+      synchronization.MazakLogEvent += (e, _) =>
+      {
+        raisedByEvent.Add(e);
+        if (e.ForeignID == load.ForeignID)
+          throw new InvalidOperationException("Mazak log subscriber failed");
+      };
+
+      var observation = synchronization.AcquireCellState("");
+      var result = synchronization.ReconcileCellState(jobLog, observation);
+      synchronization.AcknowledgeLogs(result);
+      await Assert.That(result.State.BlockedLoadResolution).IsNull();
+      await Assert.That(result.CommittedLogWatermark).IsEqualTo(later.ForeignID);
+      native.Received(1).DeleteLogs(later.ForeignID);
+      await Assert
+        .That(jobLog.MostRecentLogEntryForForeignID(load.ForeignID).Material.Single().MaterialID)
+        .IsEqualTo(material);
+      var committed = jobLog.GetRecentLog(0).ToImmutableList();
+
+      var replayed = synchronization.ReconcileCellState(jobLog, observation);
+      await Assert.That(replayed.CommittedLogWatermark).IsEqualTo(later.ForeignID);
+      await Assert.That(jobLog.GetRecentLog(0)).IsEquivalentTo(committed);
+      await Assert.That(raisedByEvent).IsEquivalentTo([load, later]);
+    }
+
+    [Test]
+    public async Task UnidentifiedLoadRemainsBlockedWhenWriteAndReceiptLookupFail()
+    {
+      AddTestJob("owned-job", "owned-part", [Process(), Process(inputQueue: "thequeue")]);
+      var time = DateTime.UtcNow.AddHours(-1);
+      var load = LoadEndEvent(time, "owned-part", process: 2) with { ForeignID = "LG002" };
+      mazakCfg = mazakCfg with
+      {
+        ResolveLoadUnloadTransaction = (_, _) =>
+          new MazakLoadUnloadResolution.Resolved
+          {
+            MaterialForLoads = ImmutableDictionary<string, MazakResolvedLoad>.Empty.Add(
+              load.ForeignID,
+              new MazakResolvedLoad { MaterialIds = [], TrackUnidentifiedMaterial = true }
+            ),
+            MaterialForUnloads = ImmutableDictionary<string, MazakResolvedUnload>.Empty,
+          },
+      };
+      var repository = Substitute.For<IRepository>();
+      repository.CurrentPalletLog(load.Pallet).Returns([]);
+      repository.LoadJob("owned-job").Returns(jobLog.LoadJob("owned-job"));
+      repository
+        .RecordLoadUnloadComplete(null, null, null, null, 0, 0, default, default, null)
+        .ThrowsForAnyArgs(new InvalidOperationException("Pallet write failed"));
+      repository
+        .MostRecentLogEntryForForeignID(load.ForeignID)
+        .Throws(new InvalidOperationException("Receipt lookup failed"));
+
+      var result = LogTranslation.HandleEvents(
+        repository,
+        mazakData with
+        {
+          Logs = [load, FollowingEvent(time)],
+        },
+        "machinespec",
+        settings,
+        chunk => raisedByEvent.AddRange(chunk.LulEndChunk ?? [chunk.NonLulEndEvt]),
+        mazakCfg,
+        mazakDataTools.ToImmutableList()
+      );
+
+      await Assert.That(result.BlockedLoadResolution.Reason).IsEqualTo("Pallet write failed");
+      await Assert.That(result.BlockedLoadResolution.CsvFiles).IsEquivalentTo([load.ForeignID]);
+      await Assert.That(result.PalletWithMostRecentEventAsLoadUnloadEnd).IsEqualTo(load.Pallet);
+      await Assert.That(raisedByEvent).IsEmpty();
+      repository.Received(1).MostRecentLogEntryForForeignID(load.ForeignID);
+      repository
+        .ReceivedWithAnyArgs(1)
+        .RecordLoadUnloadComplete(null, null, null, null, 0, 0, default, default, null);
+      repository.DidNotReceiveWithAnyArgs().GetMaterialInQueueByUnique(null, null);
     }
 
     [Test]

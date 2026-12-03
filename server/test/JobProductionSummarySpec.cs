@@ -83,6 +83,7 @@ public sealed class JobProductionSummarySpec
       Path = 1,
       ActiveOperationTime = TimeSpan.Zero,
       MaterialIDs = [],
+      AdditionalData = null!,
       UnidentifiedMaterial = new()
       {
         JobUnique = "job",

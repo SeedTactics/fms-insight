@@ -62,6 +62,8 @@ public record MazakState : ICellState
   // alongside AllData when rebuilding status against newer repository facts without replaying logs.
   public int? PalletWithUnprocessedUnloads { get; init; }
   public MazakLoadResolutionBlock? BlockedLoadResolution { get; init; }
+  internal string? MachineGroupName { get; init; }
+  internal ImmutableList<CurrentStatusAlarm> IngestionDiagnostics { get; init; } = [];
 }
 
 // Acquisition owns no repository connection. Its interval describes observation provenance,
@@ -426,15 +428,6 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       is { } rawPallet
       ? mazakConfig.TranslatePalletNumber(rawPallet)
       : (int?)null;
-    var st = ProjectStatus(
-      db,
-      mazakData,
-      machineGroupName,
-      palletWithUnprocessedUnloads,
-      acquisition.StartedAtUtc,
-      evtResults.BlockedLoadResolution
-    );
-
     var diagnostics = ImmutableList<CurrentStatusAlarm>.Empty;
     if (evtResults.BlockedLoadResolution is { } blocked)
       diagnostics = diagnostics.Add(
@@ -457,8 +450,15 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
         }
       );
 
-    foreach (var diagnostic in diagnostics)
-      st = st.AddAlarm(diagnostic);
+    var status = ProjectStatus(
+      db,
+      mazakData,
+      machineGroupName,
+      palletWithUnprocessedUnloads,
+      acquisition.StartedAtUtc,
+      evtResults.BlockedLoadResolution,
+      diagnostics
+    );
     var result = new MazakReconciliation
     {
       CommittedLogWatermark = CaptureLogWatermark(db),
@@ -476,18 +476,20 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
         StoppedBecauseRecentLogEvent =
           evtResults.StoppedBecauseRecentMachineEvent
           || evtResults.PalletWithMostRecentEventAsLoadUnloadEnd.HasValue,
-        CurrentStatus = st,
+        CurrentStatus = status,
         AllData = mazakData,
         PalletWithUnprocessedUnloads = palletWithUnprocessedUnloads,
         BlockedLoadResolution = evtResults.BlockedLoadResolution,
+        MachineGroupName = machineGroupName,
+        IngestionDiagnostics = diagnostics,
       },
     };
     ingestionDiagnostics = diagnostics;
     return result;
   }
 
-  // Keep the acquisition time, alarms and resolution evidence while applying current repository
-  // facts. This uses the same station mapping and material policy as the original projection.
+  // Retain the acquisition's time, machine group, and ingestion diagnostics while applying
+  // current repository facts and re-running the status adjustment.
   public CurrentStatus RebuildCurrentStatus(
     IRepository db,
     MazakState state,
@@ -496,15 +498,12 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
     ProjectStatus(
       db,
       state.AllData,
-      machineGroupName ?? BuildCurrentStatus.FindMachineGroupName(db),
+      machineGroupName ?? state.MachineGroupName ?? BuildCurrentStatus.FindMachineGroupName(db),
       state.PalletWithUnprocessedUnloads,
       state.CurrentStatus.TimeOfCurrentStatusUTC,
-      state.BlockedLoadResolution
-    ) with
-    {
-      Alarms = state.CurrentStatus.Alarms,
-      AlarmDetails = state.CurrentStatus.AlarmDetails,
-    };
+      state.BlockedLoadResolution,
+      state.IngestionDiagnostics
+    );
 
   private CurrentStatus ProjectStatus(
     IRepository db,
@@ -512,7 +511,8 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
     string machineGroupName,
     int? pendingPallet,
     DateTime observedAtUtc,
-    MazakLoadResolutionBlock? blocked
+    MazakLoadResolutionBlock? blocked,
+    ImmutableList<CurrentStatusAlarm> diagnostics
   )
   {
     var status = BuildCurrentStatus.Build(
@@ -525,7 +525,10 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       observedAtUtc,
       blocked
     );
-    return mazakConfig.AdjustCurrentStatus?.Invoke(db, status) ?? status;
+    status = mazakConfig.AdjustCurrentStatus?.Invoke(db, status) ?? status;
+    foreach (var diagnostic in diagnostics)
+      status = status.AddAlarm(diagnostic);
+    return status;
   }
 
   // Call outside the repository/mutation owner, using its captured progress even if isolated
