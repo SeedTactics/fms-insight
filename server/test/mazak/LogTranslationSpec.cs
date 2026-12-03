@@ -1855,6 +1855,9 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
       settings = settings with { QuarantineQueue = null };
       await AssertStillPending("requires a quarantine queue");
       settings = settings with { QuarantineQueue = originalQuarantine };
+      settings.ExternalQueues[originalQuarantine] = "http://external.invalid";
+      await AssertStillPending($"'{originalQuarantine}' is configured as an external queue");
+      settings.ExternalQueues.Remove(originalQuarantine);
       var notificationFailed = false;
       _repoCfg.NewLogEntry += (_, _, _) =>
       {

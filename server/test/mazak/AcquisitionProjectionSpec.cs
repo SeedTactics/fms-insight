@@ -69,18 +69,42 @@ public sealed partial class MazakAcquisitionSpec
     settings.Queues["quarantine"] = new QueueInfo();
     var pallet = configuration.TranslatePalletNumber(assignment.PalletNumber);
     var previous = cell.Repository.AllocateMaterialID(unique, job.PartName, job.Processes.Count);
-    cell.Repository.RecordLoadUnloadComplete(
-      toLoad:
-      [
-        new MaterialToLoadOntoFace
+    var loadedFace = new MaterialToLoadOntoFace
+    {
+      MaterialIDs = [previous],
+      Process = 1,
+      Path = 1,
+      FaceNum = 1,
+      ActiveOperationTime = TimeSpan.Zero,
+    };
+    var loadedFaces = ImmutableList.Create(loadedFace);
+    long? untouchedFaceMaterial = null;
+    long? queuedForUntouchedFace = null;
+    if (groupHasBoundary)
+    {
+      var onFace = cell.Repository.AllocateMaterialID(unique, job.PartName, job.Processes.Count);
+      untouchedFaceMaterial = onFace;
+      loadedFaces = loadedFaces.Add(
+        loadedFace with
         {
-          MaterialIDs = [previous],
-          Process = 1,
-          Path = 1,
-          FaceNum = 1,
-          ActiveOperationTime = TimeSpan.Zero,
-        },
-      ],
+          MaterialIDs = [onFace],
+          Process = 2,
+          FaceNum = 2,
+        }
+      );
+      var queued = cell.Repository.AllocateMaterialID(unique, job.PartName, job.Processes.Count);
+      queuedForUntouchedFace = queued;
+      cell.Repository.RecordAddMaterialToQueue(
+        queued,
+        1,
+        job.Processes[1].Paths[0].InputQueue,
+        -1,
+        null,
+        "SetByOperator"
+      );
+    }
+    cell.Repository.RecordLoadUnloadComplete(
+      toLoad: loadedFaces,
       toUnload: [],
       previouslyLoaded: [],
       previouslyUnloaded: [],
@@ -170,7 +194,8 @@ public sealed partial class MazakAcquisitionSpec
           )
           .ToImmutableList(),
         PalletSubStatuses = data
-          .PalletSubStatuses.Append(assignment with { PalletNumber = laterPallet })
+          .PalletSubStatuses.Append(assignment with { PartProcessNumber = 2 })
+          .Append(assignment with { PalletNumber = laterPallet })
           .ToImmutableList(),
         PalletPositions = data
           .PalletPositions.Append(
@@ -193,7 +218,7 @@ public sealed partial class MazakAcquisitionSpec
     await Assert.That(state.PalletWithUnprocessedUnloads).IsEqualTo(pallet);
     await Assert.That(state.StoppedBecauseRecentLogEvent).IsTrue();
     await Assert
-      .That(state.CurrentStatus.Material.Single(m => m.Location.PalletNum == pallet).MaterialID)
+      .That(MaterialOnFace(state.CurrentStatus, 1))
       .IsEqualTo(requireResolution ? -1L : raw);
     if (requireResolution)
     {
@@ -203,6 +228,7 @@ public sealed partial class MazakAcquisitionSpec
     }
     if (groupHasBoundary)
     {
+      await AssertUntouchedFaceAndQueue(state.CurrentStatus);
       await Assert.That(state.CurrentStatus.Alarms).DoesNotContain(queueAlarm.Message);
       var blocked = state.BlockedLoadResolution!;
       await Assert.That(blocked.Controller).IsEqualTo("west");
@@ -233,11 +259,10 @@ public sealed partial class MazakAcquisitionSpec
     var correctedHistory = cell.Repository.GetRecentLog(0).ToImmutableList();
     cell.Native.ClearReceivedCalls();
     var rebuilt = synchronization.RebuildCurrentStatus(cell.Repository, state);
-    await Assert
-      .That(rebuilt.Material.Single(m => m.Location.PalletNum == pallet).MaterialID)
-      .IsEqualTo(requireResolution ? -1L : replacement);
+    await Assert.That(MaterialOnFace(rebuilt, 1)).IsEqualTo(requireResolution ? -1L : replacement);
     if (groupHasBoundary)
     {
+      await AssertUntouchedFaceAndQueue(rebuilt);
       await Assert
         .That(rebuilt.Material.Single(m => m.Location.PalletNum == laterInsightPallet).MaterialID)
         .IsEqualTo(-1L);
@@ -284,6 +309,18 @@ public sealed partial class MazakAcquisitionSpec
       await Assert.That(cleared.Alarms).Contains(blockedAlarm.Message);
       await Assert.That(cleared.AlarmDetails).DoesNotContain(queueAlarm);
       await Assert.That(cleared.Alarms).DoesNotContain(queueAlarm.Message);
+    }
+
+    long MaterialOnFace(CurrentStatus status, int face) =>
+      status
+        .Material.Single(m => m.Location.PalletNum == pallet && m.Location.Face == face)
+        .MaterialID;
+
+    async Task AssertUntouchedFaceAndQueue(CurrentStatus status)
+    {
+      await Assert.That((long?)MaterialOnFace(status, 2)).IsEqualTo(untouchedFaceMaterial);
+      var queued = status.Material.Single(m => m.MaterialID == queuedForUntouchedFace);
+      await Assert.That(queued.Location.Type).IsEqualTo(InProcessMaterialLocation.LocType.InQueue);
     }
   }
 }

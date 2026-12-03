@@ -305,6 +305,10 @@ namespace MazakMachineInterface
             jobDB,
             oldCycles.SelectMany(e => e.Material).Select(m => m.MaterialID)
           );
+          // An explicit block identifies the unprocessed faces. Use committed history for
+          // the other faces, and reserve pending-load inference for ordinary trailing groups.
+          var inferPendingLoad =
+            blockedLoadResolution is null && palletWithUnprocessedUnloads == palName;
 
           //Add the material currently on the pallet
           foreach (var palSub in mazakData.PalletSubStatuses)
@@ -329,11 +333,17 @@ namespace MazakMachineInterface
               ? splitFP
               : palSub.PartProcessNumber;
 
-            var pending = palletWithUnprocessedUnloads == palName;
             var matIDs = new Queue<long>(
               palletUnresolvedFaces.Contains(palSub.PartProcessNumber)
                 ? []
-                : FindMatIDsFromOldCycles(oldCycles, pending, job, palFmsProc, jobDB, removals)
+                : FindMatIDsFromOldCycles(
+                  oldCycles,
+                  inferPendingLoad,
+                  job,
+                  palFmsProc,
+                  jobDB,
+                  removals
+                )
             );
 
             for (int i = 1; i <= palSub.FixQuantity; i++)

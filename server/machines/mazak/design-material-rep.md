@@ -78,11 +78,11 @@ it. [CSV reader](db/LogCSV.cs) · [Visit translation](sync/LogTranslation.cs)
 
 A resolver can request a fresh tracking ID for each piece when Mazak confirms a load's route and
 quantity and the source identities are unknown. This applies to completed loads. The repository
-commits the IDs, load and signals for the configured quarantine queue in one transaction. An exact
-unload resolver still chooses the destination. Keep the quarantine disposition through any
-intermediate basket. `GetJobProductionSummary` excludes these tracking IDs from entries and
-completions for their lifetime. The event history and native Mazak counts continue to describe the
-physical work. [Job quantities](design-quantity-ownership.md)
+commits the IDs, load and quarantine signals in one transaction. The quarantine queue must be local
+because these tracking IDs have no serial. An exact unload resolver still chooses the destination.
+Keep the quarantine disposition through any intermediate basket. `GetJobProductionSummary` excludes
+these tracking IDs from entries and completions for their lifetime. The event history and native
+Mazak counts continue to describe the physical work. [Job quantities](design-quantity-ownership.md)
 
 Enable `LoadStationsRequiringResolution` for stations where ordinary queue selection would attribute
 the load to the wrong pieces. When a required load cannot be recorded, subsequent polls retry that

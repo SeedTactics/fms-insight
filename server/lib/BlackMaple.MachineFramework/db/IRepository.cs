@@ -831,6 +831,8 @@ namespace BlackMaple.MachineFramework
     public required string PartName { get; init; }
     public required int NumProcesses { get; init; }
     public required int Quantity { get; init; }
+
+    // These tracking IDs have no serial, so quarantine must be local.
     public required string QuarantineQueue { get; init; }
   }
 

@@ -2293,7 +2293,7 @@ namespace BlackMaple.MachineFramework
           ValidateBasketContentsChanges(contentsOperation, basketTransaction);
 
         var logs = new List<LogEntry>();
-        var loadFaces = AllocateUnidentifiedPalletLoads(toLoad, trans);
+        var loadFaces = AllocateUnidentifiedPalletLoads(toLoad, externalQueues, trans);
 
         // calculate total active time and total material count to be able
         // to split the totalElpased up
@@ -2435,14 +2435,18 @@ namespace BlackMaple.MachineFramework
 
     private IReadOnlyList<MaterialToLoadOntoFace> AllocateUnidentifiedPalletLoads(
       IReadOnlyList<MaterialToLoadOntoFace> faces,
+      IReadOnlyDictionary<string, string> externalQueues,
       IDbTransaction trans
     ) =>
       faces?.Any(face => face.UnidentifiedMaterial is not null) == true
-        ? faces.Select(face => AllocateUnidentifiedPalletLoad(face, trans)).ToImmutableList()
+        ? faces
+          .Select(face => AllocateUnidentifiedPalletLoad(face, externalQueues, trans))
+          .ToImmutableList()
         : faces;
 
     private MaterialToLoadOntoFace AllocateUnidentifiedPalletLoad(
       MaterialToLoadOntoFace face,
+      IReadOnlyDictionary<string, string> externalQueues,
       IDbTransaction trans
     )
     {
@@ -2450,6 +2454,10 @@ namespace BlackMaple.MachineFramework
         return face;
       if (string.IsNullOrWhiteSpace(unidentified.QuarantineQueue))
         throw new ArgumentException("An unidentified load requires a quarantine queue.");
+      if (externalQueues?.ContainsKey(unidentified.QuarantineQueue) == true)
+        throw new ArgumentException(
+          $"An unidentified load requires a local quarantine queue. '{unidentified.QuarantineQueue}' is configured as an external queue."
+        );
       if (
         !face.MaterialIDs.IsEmpty
         || unidentified.Quantity <= 0
