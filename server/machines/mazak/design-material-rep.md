@@ -65,26 +65,28 @@ can leave the identities uncertain even when Mazak reported the physical transfe
 
 The reader groups related end records for a pallet visit so elapsed time can be distributed across
 the operations. By default, a trailing group waits for a later event. A backend can configure a
-quiet interval for an individual Insight load station. The interval starts when a scan first sees
-the group, and a fresh scan must confirm the same records after the interval. A new file in the
-group restarts the interval. Each record describes one whole-set transfer and corresponds to one
-Insight load or unload event. The filename identifies the event within the controller that emitted
-it. [CSV reader](db/LogCSV.cs) · [Visit translation](sync/LogTranslation.cs)
+quiet interval for an individual Insight load station. Mazak publishes the face CSVs together at
+visit completion. A padded interval and a fresh scan let that batch settle. The interval starts when
+a scan first sees the group. An empty scan starts no interval, and a new file in the group restarts
+it. Each record describes one whole-set transfer and corresponds to one Insight load or unload
+event. The filename identifies the event within the controller that emitted it.
+[CSV reader](db/LogCSV.cs) · [Visit translation](sync/LogTranslation.cs)
 
 A resolver can request a fresh tracking ID for each piece when Mazak confirms a load's route and
-quantity and the source identities are unknown. The repository commits the IDs, load and signals for
-the configured quarantine queue in one transaction. An exact unload resolver still chooses the
-destination. Keep the quarantine disposition through any intermediate basket.
-`GetJobProductionSummary` excludes these tracking IDs from entries and completions for their
-lifetime. The event history and native Mazak counts continue to describe the physical work.
-[Job quantities](design-quantity-ownership.md)
+quantity and the source identities are unknown. This applies to completed loads. The repository
+commits the IDs, load and signals for the configured quarantine queue in one transaction. An exact
+unload resolver still chooses the destination. Keep the quarantine disposition through any
+intermediate basket. `GetJobProductionSummary` excludes these tracking IDs from entries and
+completions for their lifetime. The event history and native Mazak counts continue to describe the
+physical work. [Job quantities](design-quantity-ownership.md)
 
 Enable `LoadStationsRequiringResolution` for stations where ordinary queue selection would attribute
 the load to the wrong pieces. When a required load cannot be recorded, subsequent polls retry that
-group. Later CSVs and synchronization actions on that controller wait, including those for its other
-stations. A permanent route or resolver error therefore requires intervention. With the default
-policy, a failed resolution or rolled-back transaction permits ordinary queue selection even if the
-resolver requested unidentified tracking.
+group. An explicit unidentified load also leaves the group pending if validation or recording fails.
+Later CSVs and synchronization actions on that controller wait, including those for its other
+stations. Status reports the controller, station, pallet, files, and reason. Faces affected by
+unprocessed transfers show controller quantities with unknown material identities, including on
+rebuild from the retained observation. A permanent route or resolver error requires intervention.
 
 ## Schedule quantity and rework
 

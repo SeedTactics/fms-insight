@@ -84,6 +84,27 @@ namespace MazakMachineInterface
       string machineGroupName,
       int? palletWithUnprocessedUnloads,
       DateTime utcNow
+    ) =>
+      Build(
+        jobDB,
+        fmsSettings,
+        mazakCfg,
+        mazakData,
+        machineGroupName,
+        palletWithUnprocessedUnloads,
+        utcNow,
+        blockedLoadResolution: null
+      );
+
+    internal static CurrentStatus Build(
+      IRepository jobDB,
+      FMSSettings fmsSettings,
+      MazakConfig mazakCfg,
+      MazakAllData mazakData,
+      string machineGroupName,
+      int? palletWithUnprocessedUnloads,
+      DateTime utcNow,
+      MazakLoadResolutionBlock blockedLoadResolution
     )
     {
       //Load process and path numbers
@@ -226,20 +247,24 @@ namespace MazakMachineInterface
       //Now add pallets
       var palletsByName = ImmutableDictionary.CreateBuilder<int, PalletStatus>();
       var material = ImmutableList.CreateBuilder<InProcessMaterial>();
-      // Until a required load has a receipt, only the controller's physical quantity is known.
-      // Use the pending pallet and retained CSV acquisition for the same result on a status rebuild.
-      var facesRequiringResolution =
-        !mazakCfg.LoadStationsRequiringResolution.IsEmpty
-        && palletWithUnprocessedUnloads is { } pendingPallet
-        && mazakData is MazakAllDataAndLogs { Logs: { } pendingLogs }
-          ? pendingLogs
-            .Where(e =>
-              mazakCfg.TranslatePalletNumber(e.Pallet) == pendingPallet
-              && LogTranslation.RequiresLoadResolution(mazakCfg, e)
+      // A blocked group leaves every later transfer unprocessed, including visits on other
+      // pallets. The same retained acquisition must identify those faces after a status rebuild.
+      var unresolvedFaces = mazakData is MazakAllDataAndLogs { Logs: { } pendingLogs }
+        ? pendingLogs
+          .Where(e =>
+            e.Pallet > 0
+            && e.Process > 0
+            && (
+              blockedLoadResolution is { } blocked
+                ? (e.Code is LogCode.LoadEnd or LogCode.UnloadEnd)
+                  && StringComparer.Ordinal.Compare(e.ForeignID, blocked.CsvFiles[0]) >= 0
+                : palletWithUnprocessedUnloads == mazakCfg.TranslatePalletNumber(e.Pallet)
+                  && LogTranslation.RequiresLoadResolution(mazakCfg, e)
             )
-            .Select(e => e.Process)
-            .ToImmutableHashSet()
-          : ImmutableHashSet<int>.Empty;
+          )
+          .GroupBy(e => mazakCfg.TranslatePalletNumber(e.Pallet))
+          .ToImmutableDictionary(g => g.Key, g => g.Select(e => e.Process).ToImmutableHashSet())
+        : ImmutableDictionary<int, ImmutableHashSet<int>>.Empty;
       var palOnHold = mazakData
         .PalletStatuses?.GroupBy(p => p.PalletNumber)
         .ToDictionary(g => mazakCfg.TranslatePalletNumber(g.Key), g => g.Any(p => p.IsOnHold > 0));
@@ -251,6 +276,10 @@ namespace MazakMachineInterface
         )
         {
           var palName = mazakCfg.TranslatePalletNumber(palRow.PalletNumber);
+          var palletUnresolvedFaces = unresolvedFaces.GetValueOrDefault(
+            palName,
+            ImmutableHashSet<int>.Empty
+          );
           var palLoc = FindPalletLocation(
             machineGroupName,
             mazakData,
@@ -302,7 +331,7 @@ namespace MazakMachineInterface
 
             var pending = palletWithUnprocessedUnloads == palName;
             var matIDs = new Queue<long>(
-              pending && facesRequiringResolution.Contains(palSub.PartProcessNumber)
+              palletUnresolvedFaces.Contains(palSub.PartProcessNumber)
                 ? []
                 : FindMatIDsFromOldCycles(oldCycles, pending, job, palFmsProc, jobDB, removals)
             );
@@ -445,7 +474,8 @@ namespace MazakMachineInterface
               oldCycles,
               removals,
               partNameToNumProc,
-              fmsSettings
+              fmsSettings,
+              palletUnresolvedFaces
             );
           }
         }
@@ -912,7 +942,8 @@ namespace MazakMachineInterface
       List<BlackMaple.MachineFramework.LogEntry> oldCycles,
       IReadOnlyDictionary<long, long> removals,
       IReadOnlyDictionary<string, int> partNameToNumProc,
-      FMSSettings fmsSettings
+      FMSSettings fmsSettings,
+      ImmutableHashSet<int> unresolvedFaces
     )
     {
       var queuedMats = new Dictionary<(string uniq, int proc), List<QueuedMaterial>>();
@@ -942,7 +973,9 @@ namespace MazakMachineInterface
         var fmsUnloadProc = unloadComment.JobProcessForMazakProcess(unload.Process);
 
         var matIDs = new Queue<long>(
-          FindMatIDsFromOldCycles(oldCycles, false, job, fmsUnloadProc, log, removals)
+          unresolvedFaces.Contains(unload.Process)
+            ? []
+            : FindMatIDsFromOldCycles(oldCycles, false, job, fmsUnloadProc, log, removals)
         );
 
         InProcessMaterialAction loadAction = null;
@@ -1090,7 +1123,7 @@ namespace MazakMachineInterface
             }
 
             var queue = job.Processes[fmsOperationProc - 1][0].InputQueue;
-            if (!string.IsNullOrEmpty(queue))
+            if (!string.IsNullOrEmpty(queue) && !unresolvedFaces.Contains(operation.Process))
             {
               var key = (uniq: uniq, proc: fmsOperationProc);
               if (queuedMats.ContainsKey(key))

@@ -145,6 +145,7 @@ namespace MazakMachineInterface
     {
       public required bool StoppedBecauseRecentMachineEvent { get; init; }
       public required int? PalletWithMostRecentEventAsLoadUnloadEnd { get; init; }
+      public MazakLoadResolutionBlock BlockedLoadResolution { get; init; }
       public required bool PalletStatusChanged { get; init; }
     }
 
@@ -235,24 +236,56 @@ namespace MazakMachineInterface
     {
       var stoppedFromMcEvt = false;
       int? palForFinalEvts = null;
+      MazakLoadResolutionBlock blocked = null;
 
       foreach (var e in ChunkLulEvents(mazakData.Logs))
       {
         if (e.LulEndChunk != null)
         {
+          var records = e.LulEndChunk;
+          string reason;
           try
           {
-            HandleLoadEnd(e.LulEndChunk);
+            reason = HandleLoadEnd(records);
+          }
+          catch (Exception ex)
+          {
+            Log.Error(ex, "Error translating log event at time {t}", records[0].TimeUTC);
+            if (!RequiresLoadResolution(records))
+              continue;
+            reason = ex.Message;
+          }
+          if (reason is not null)
+          {
+            var load = records.FirstOrDefault(e => RequiresLoadResolution(mazakConfig, e))
+              ?? records.FirstOrDefault(e => e.Code == LogCode.LoadEnd)
+              ?? records[0];
+            blocked = new MazakLoadResolutionBlock
+            {
+              Controller = string.IsNullOrWhiteSpace(mazakConfig.CsvLogSource)
+                ? "Mazak"
+                : mazakConfig.CsvLogSource,
+              LoadStation = mazakConfig.TranslateLoadStationNumber(load.StationNumber),
+              Pallet = mazakConfig.TranslatePalletNumber(load.Pallet),
+              CsvFiles = records
+                .Select(e => e.ForeignID[mazakConfig.CsvLogForeignIDPrefix.Length..])
+                .ToImmutableList(),
+              Reason = reason,
+            };
+            palForFinalEvts = load.Pallet;
+            break;
+          }
+          try
+          {
             onMazakLog(e);
           }
           catch (Exception ex)
           {
-            Log.Error(ex, "Error translating log event at time {t}", e.LulEndChunk[0].TimeUTC);
-            if (RequiresLoadResolution(e.LulEndChunk))
-            {
-              palForFinalEvts = e.LulEndChunk[0].Pallet;
-              break;
-            }
+            Log.Error(
+              ex,
+              "Notification failed after translating Mazak load/unload {ForeignId}",
+              records[0].ForeignID
+            );
           }
         }
         else if (e.NonLulEndEvt != null)
@@ -291,11 +324,12 @@ namespace MazakMachineInterface
       {
         StoppedBecauseRecentMachineEvent = stoppedFromMcEvt,
         PalletWithMostRecentEventAsLoadUnloadEnd = palForFinalEvts,
+        BlockedLoadResolution = blocked,
         PalletStatusChanged = palStChanged,
       };
     }
 
-    private void HandleLoadEnd(IReadOnlyList<LogEntry> es)
+    private string HandleLoadEnd(IReadOnlyList<LogEntry> es)
     {
       int pallet = mazakConfig.TranslatePalletNumber(es[0].Pallet);
       int loadStation = mazakConfig.TranslateLoadStationNumber(es[0].StationNumber);
@@ -315,6 +349,9 @@ namespace MazakMachineInterface
           var resolution = resolve(repo, context);
           if (resolution is MazakLoadUnloadResolution.Resolved exact)
           {
+            requiresResolution |=
+              exact.MaterialForLoads?.Values.Any(load => load?.TrackUnidentifiedMaterial == true)
+              == true;
             (exactLoads, exactUnloads) = BuildResolvedLoadUnload(context, exact, cycle);
             basketCompletion = exact.BasketCompletion;
           }
@@ -323,7 +360,7 @@ namespace MazakMachineInterface
             var reason = (resolution as MazakLoadUnloadResolution.UnableToResolve)?.Reason
               ?? "Missing resolution";
             if (requiresResolution)
-              throw new InvalidOperationException(reason);
+              return reason;
             Log.Error(
               "Unable to resolve exact Mazak L/U {ForeignId}: {Reason}. Using ordinary translation.",
               es[0].ForeignID,
@@ -331,8 +368,10 @@ namespace MazakMachineInterface
             );
           }
         }
-        catch (Exception ex) when (!requiresResolution)
+        catch (Exception ex)
         {
+          if (requiresResolution)
+            return ex.Message;
           Log.Error(
             ex,
             "Unable to resolve exact Mazak L/U {ForeignId}. Using ordinary translation.",
@@ -346,7 +385,7 @@ namespace MazakMachineInterface
         try
         {
           RecordLoadUnload(exactLoads, exactUnloads, basketCompletion);
-          return;
+          return null;
         }
         catch (Exception ex)
         {
@@ -354,25 +393,38 @@ namespace MazakMachineInterface
           // falling back: a notification failure must never record a second pallet operation.
           // If this read itself fails, let Process report the isolated failure and continue
           // with other evidence rather than risk a duplicate write.
-          if (
-            es.All(e =>
+          bool committed;
+          try
+          {
+            committed = es.All(e =>
               repo.MostRecentLogEntryForForeignID(e.ForeignID) is { } log
               && log.LogType == LogType.LoadUnloadCycle
               && !log.StartOfCycle
               && log.Pallet == pallet
+              && log.LocationNum == loadStation
               && log.Result == (e.Code == LogCode.LoadEnd ? "LOAD" : "UNLOAD")
-            )
-          )
+            );
+          }
+          catch (Exception probeError) when (requiresResolution)
+          {
+            Log.Error(
+              probeError,
+              "Unable to check the durable result of Mazak load/unload {ForeignId}",
+              es[0].ForeignID
+            );
+            return ex.Message;
+          }
+          if (committed)
           {
             Log.Error(
               ex,
               "Exact Mazak L/U {ForeignId} committed but notification failed. Consuming without replay.",
               es[0].ForeignID
             );
-            return;
+            return null;
           }
           if (requiresResolution)
-            throw;
+            return ex.Message;
           Log.Error(
             ex,
             "Exact Mazak L/U {ForeignId} did not commit. Using ordinary translation.",
@@ -382,8 +434,9 @@ namespace MazakMachineInterface
       }
 
       if (requiresResolution)
-        throw new InvalidOperationException("This station requires an explicit load resolution.");
+        return "This station requires an explicit load resolution.";
       RecordLoadUnload(FindMatToLoad(es, cycle), FindMatToUnload(es, cycle), null);
+      return null;
 
       void RecordLoadUnload(
         IReadOnlyList<MaterialToLoadOntoFace> loads,

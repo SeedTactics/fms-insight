@@ -1816,23 +1816,27 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
     }
 
     [Test]
-    public async Task RequiredLoadWaitsForExplicitResolutionAndTracksUnidentifiedMaterialOnce()
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task UnidentifiedLoadStaysPendingUntilItCanCommit(bool required)
     {
       AddTestJob("owned-job", "owned-part", [Process(), Process(inputQueue: "thequeue")]);
       var queued = jobLog.AllocateMaterialID("owned-job", "owned-part", 2);
       jobLog.RecordAddMaterialToQueue(queued, 1, "thequeue", -1, null, "Test");
-      var resolve = false;
+      var originalQuarantine = settings.QuarantineQueue;
+      var selected = ImmutableList.Create(queued);
+      var resolve = !required;
       mazakCfg = mazakCfg with
       {
         LoadStationNumbers = [20],
-        LoadStationsRequiringResolution = [20],
+        LoadStationsRequiringResolution = required ? [20] : [],
         ResolveLoadUnloadTransaction = (_, visit) =>
           resolve
             ? new MazakLoadUnloadResolution.Resolved
             {
               MaterialForLoads = ImmutableDictionary<string, MazakResolvedLoad>.Empty.Add(
                 visit.Loads.Single().ForeignId,
-                new MazakResolvedLoad { MaterialIds = [], TrackUnidentifiedMaterial = true }
+                new MazakResolvedLoad { MaterialIds = selected, TrackUnidentifiedMaterial = true }
               ),
               MaterialForUnloads = ImmutableDictionary<string, MazakResolvedUnload>.Empty,
             }
@@ -1840,13 +1844,15 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
       };
       var time = DateTime.UtcNow.AddHours(-1);
       var load = LoadEndEvent(time, "owned-part", process: 2) with { ForeignID = "LG002" };
-      var pending = TranslateChunk(load, FollowingEvent(time));
-      await Assert.That(pending.PalletWithMostRecentEventAsLoadUnloadEnd).IsEqualTo(1);
-      await Assert.That(raisedByEvent).IsEmpty();
-      await Assert.That(jobLog.IsMaterialInQueue(queued)).IsTrue();
-      await Assert.That(jobLog.GetMaterialDetails(queued + 1)).IsNull();
+      await AssertStillPending(
+        required ? "Unsettled pallet handoff" : "cannot select material IDs"
+      );
 
       resolve = true;
+      selected = [];
+      settings = settings with { QuarantineQueue = null };
+      await AssertStillPending("requires a quarantine queue");
+      settings = settings with { QuarantineQueue = originalQuarantine };
       var notificationFailed = false;
       _repoCfg.NewLogEntry += (_, _, _) =>
       {
@@ -1878,6 +1884,32 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
       var summary = jobLog.GetJobProductionSummary("owned-job");
       await Assert.That(summary.AutomationEntryMaterialIds).IsEmpty();
       await Assert.That(summary.LastLoadUnloadTime).IsEqualTo(receipt.EndTimeUTC);
+
+      mazakCfg = mazakCfg with { ResolveLoadUnloadTransaction = null };
+      var unload = load with
+      {
+        ForeignID = "LG004",
+        TimeUTC = time.AddMinutes(2),
+        Code = LogCode.UnloadEnd,
+      };
+      TranslateChunk(unload, FollowingEvent(unload.TimeUTC) with { ForeignID = "LG005" });
+      await Assert
+        .That(jobLog.GetMaterialInAllQueues().Single(m => m.MaterialID == tracking).Queue)
+        .IsEqualTo(originalQuarantine);
+      await Assert.That(jobLog.IsMaterialInQueue(queued)).IsTrue();
+      await Assert.That(jobLog.GetJobProductionSummary("owned-job").Completed).IsEmpty();
+
+      async Task AssertStillPending(string reason)
+      {
+        var pending = TranslateChunk(load, FollowingEvent(time));
+        await Assert.That(pending.PalletWithMostRecentEventAsLoadUnloadEnd).IsEqualTo(1);
+        await Assert.That(pending.BlockedLoadResolution.Reason).Contains(reason);
+        await Assert.That(pending.BlockedLoadResolution.CsvFiles).IsEquivalentTo([load.ForeignID]);
+        await Assert.That(raisedByEvent).IsEmpty();
+        await Assert.That(jobLog.IsMaterialInQueue(queued)).IsTrue();
+        await Assert.That(jobLog.GetMaterialDetails(queued + 1)).IsNull();
+        await Assert.That(jobLog.MaxForeignIDInRange("LG", "LH")).IsEmpty();
+      }
     }
 
     [Test]

@@ -821,7 +821,7 @@ namespace BlackMaple.MachineFramework
     public string OriginalMessage { get; init; } = null;
 
     // Create tracking IDs and signal quarantine in the confirmed pallet load transaction.
-    // MaterialIDs must be empty when the source identity is unknown.
+    // Only RecordLoadUnloadComplete accepts this. MaterialIDs must be empty.
     public UnidentifiedPalletLoad UnidentifiedMaterial { get; init; }
   }
 

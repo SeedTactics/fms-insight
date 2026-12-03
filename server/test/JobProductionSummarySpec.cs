@@ -70,7 +70,7 @@ public sealed class JobProductionSummarySpec
     };
 
   [Test]
-  public async Task UnidentifiedPartialLoadCarriesTrackingIdsThroughPalletCompletion()
+  public async Task UnidentifiedMaterialRequiresCompletedLoadAndNeverCountsAsProduction()
   {
     using var config = RepositoryConfig.InitializeMemoryDB(null, Guid.NewGuid());
     using var db = config.OpenConnection();
@@ -93,7 +93,25 @@ public sealed class JobProductionSummarySpec
       },
       ForeignID = "confirmed-load",
     };
-    var logs = db.RecordPartialLoadUnload([face], [], 1, 1, TimeSpan.Zero, time, null).ToList();
+    var before = db.GetRecentLog(0).ToImmutableList();
+    await Assert
+      .That(() => db.RecordPartialLoadUnload([face], [], 1, 1, TimeSpan.Zero, time, null).ToList())
+      .Throws<ArgumentException>();
+    await Assert.That(db.GetRecentLog(0)).IsEquivalentTo(before);
+    await Assert.That(db.GetMaterialDetails(known + 1)).IsNull();
+
+    var logs = db.RecordLoadUnloadComplete(
+        toLoad: [face],
+        previouslyLoaded: [],
+        toUnload: [],
+        previouslyUnloaded: [],
+        lulNum: 1,
+        pallet: 1,
+        totalElapsed: TimeSpan.Zero,
+        timeUTC: time,
+        externalQueues: null
+      )
+      .ToList();
     var load = logs.Single(e => e is { LogType: LogType.LoadUnloadCycle, Result: "LOAD" });
     var ids = load.Material.Select(m => m.MaterialID).ToArray();
     await Assert.That(ids.Distinct().Count()).IsEqualTo(2);
@@ -106,17 +124,6 @@ public sealed class JobProductionSummarySpec
           .Select(e => e.Material.Single().MaterialID)
       )
       .IsEquivalentTo(ids);
-    db.RecordLoadUnloadComplete(
-      toLoad: [],
-      previouslyLoaded: ids.Select(id => Material(id, 2)).ToList(),
-      toUnload: [],
-      previouslyUnloaded: [],
-      lulNum: 1,
-      pallet: 1,
-      totalElapsed: TimeSpan.Zero,
-      timeUTC: time.AddMinutes(1),
-      externalQueues: null
-    );
     PalletUnload(db, ids, 2, time.AddMinutes(5));
     PalletLoad(db, [known], 2, time.AddMinutes(6));
     PalletUnload(db, [known], 2, time.AddMinutes(10));

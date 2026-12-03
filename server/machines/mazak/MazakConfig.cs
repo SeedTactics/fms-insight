@@ -198,7 +198,8 @@ namespace MazakMachineInterface
     // The callback must only read the repository and supply a resolution; it must not write FMS or
     // close external occurrences. The translator commits; external reconciliation can observe it.
     // In the default policy, missing, invalid, or unsuccessful resolutions retain ordinary
-    // translation. A station requiring resolution leaves an unrecorded load group pending.
+    // translation. A required resolution or an explicit unidentified load leaves an
+    // unrecorded group pending.
     public Func<
       IRepository,
       MazakLoadUnloadContext,
@@ -209,8 +210,10 @@ namespace MazakMachineInterface
     // resolution leaves the CSV group pending and cannot select material from ordinary queues.
     public ImmutableHashSet<int> LoadStationsRequiringResolution { get; init; } = [];
 
-    // Optional quiet periods keyed by Insight load station number. A fresh scan must confirm
-    // the same trailing CSV group after the period. Other stations wait for a later event.
+    // Optional quiet periods keyed by Insight load station number. Mazak publishes the face CSVs
+    // together at visit completion. A padded interval and a fresh scan of the same trailing group
+    // let that batch settle. An empty scan cannot start the interval. Other stations wait for a
+    // later event.
     public ImmutableDictionary<int, TimeSpan> TrailingLoadUnloadQuietPeriods { get; init; } =
       ImmutableDictionary<int, TimeSpan>.Empty;
 

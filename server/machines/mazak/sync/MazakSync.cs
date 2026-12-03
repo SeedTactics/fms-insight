@@ -41,6 +41,15 @@ using BlackMaple.MachineFramework;
 
 namespace MazakMachineInterface;
 
+public sealed record MazakLoadResolutionBlock
+{
+  public required string Controller { get; init; }
+  public required int LoadStation { get; init; }
+  public required int Pallet { get; init; }
+  public required ImmutableList<string> CsvFiles { get; init; }
+  public required string Reason { get; init; }
+}
+
 public record MazakState : ICellState
 {
   public required bool StateUpdated { get; init; }
@@ -49,9 +58,10 @@ public record MazakState : ICellState
   public required CurrentStatus CurrentStatus { get; init; }
   public required MazakAllDataAndLogs AllData { get; init; }
 
-  // Insight pallet number whose final load/unload batch is incomplete. Retain this context
+  // Insight pallet number of the trailing or blocked load/unload group. Retain this context
   // alongside AllData when rebuilding status against newer repository facts without replaying logs.
   public int? PalletWithUnprocessedUnloads { get; init; }
+  public MazakLoadResolutionBlock? BlockedLoadResolution { get; init; }
 }
 
 // Acquisition owns no repository connection. Its interval describes observation provenance,
@@ -416,21 +426,26 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       is { } rawPallet
       ? mazakConfig.TranslatePalletNumber(rawPallet)
       : (int?)null;
-    var st = BuildCurrentStatus.Build(
+    var st = ProjectStatus(
       db,
-      settings,
-      mazakConfig,
       mazakData,
-      machineGroupName: machineGroupName,
+      machineGroupName,
       palletWithUnprocessedUnloads,
-      acquisition.StartedAtUtc
+      acquisition.StartedAtUtc,
+      evtResults.BlockedLoadResolution
     );
 
-    if (mazakConfig != null && mazakConfig.AdjustCurrentStatus != null)
-    {
-      st = mazakConfig.AdjustCurrentStatus(db, st);
-    }
     var diagnostics = ImmutableList<CurrentStatusAlarm>.Empty;
+    if (evtResults.BlockedLoadResolution is { } blocked)
+      diagnostics = diagnostics.Add(
+        new CurrentStatusAlarm
+        {
+          Code = "mazak-load-resolution-blocked",
+          Message =
+            $"{blocked.Controller} could not record load station {blocked.LoadStation}, pallet {blocked.Pallet}, CSV {string.Join(", ", blocked.CsvFiles)}. {blocked.Reason}",
+          Impact = AlarmImpact.Informational,
+        }
+      );
     if (lastToolReadFailed)
       diagnostics = diagnostics.Add(
         new CurrentStatusAlarm
@@ -464,10 +479,53 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
         CurrentStatus = st,
         AllData = mazakData,
         PalletWithUnprocessedUnloads = palletWithUnprocessedUnloads,
+        BlockedLoadResolution = evtResults.BlockedLoadResolution,
       },
     };
     ingestionDiagnostics = diagnostics;
     return result;
+  }
+
+  // Keep the acquisition time, alarms and resolution evidence while applying current repository
+  // facts. This uses the same station mapping and material policy as the original projection.
+  public CurrentStatus RebuildCurrentStatus(
+    IRepository db,
+    MazakState state,
+    string? machineGroupName = null
+  ) =>
+    ProjectStatus(
+      db,
+      state.AllData,
+      machineGroupName ?? BuildCurrentStatus.FindMachineGroupName(db),
+      state.PalletWithUnprocessedUnloads,
+      state.CurrentStatus.TimeOfCurrentStatusUTC,
+      state.BlockedLoadResolution
+    ) with
+    {
+      Alarms = state.CurrentStatus.Alarms,
+      AlarmDetails = state.CurrentStatus.AlarmDetails,
+    };
+
+  private CurrentStatus ProjectStatus(
+    IRepository db,
+    MazakAllData data,
+    string machineGroupName,
+    int? pendingPallet,
+    DateTime observedAtUtc,
+    MazakLoadResolutionBlock? blocked
+  )
+  {
+    var status = BuildCurrentStatus.Build(
+      db,
+      settings,
+      mazakConfig,
+      data,
+      machineGroupName,
+      pendingPallet,
+      observedAtUtc,
+      blocked
+    );
+    return mazakConfig.AdjustCurrentStatus?.Invoke(db, status) ?? status;
   }
 
   // Call outside the repository/mutation owner, using its captured progress even if isolated

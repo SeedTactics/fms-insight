@@ -1748,6 +1748,11 @@ namespace BlackMaple.MachineFramework
       PalletBasketLoadUnloadCompletion palletBasketCompletion = null
     )
     {
+      if (toLoad?.Any(face => face.UnidentifiedMaterial is not null) == true)
+        throw new ArgumentException(
+          "Unidentified material requires a completed pallet load.",
+          nameof(toLoad)
+        );
       ValidatePalletBasketCompletion(palletBasketCompletion, toLoad, toUnload);
       var contentsOperation = PalletBasketContentsOperation(palletBasketCompletion);
       var basketLoads = BasketTransferMaterialPositions<PalletBasketTransfer.LoadOntoBasket>(
@@ -1771,17 +1776,16 @@ namespace BlackMaple.MachineFramework
           ValidateBasketContentsChanges(contentsOperation, basketTransaction);
 
         var logs = new List<LogEntry>();
-        var loadFaces = AllocateUnidentifiedPalletLoads(toLoad, trans);
 
         // calculate total active time and total material count to be able
         // to split the totalElpased up
         var totMatCnt =
-          (loadFaces?.Sum(l => l.MaterialIDs.Count) ?? 0)
+          (toLoad?.Sum(l => l.MaterialIDs.Count) ?? 0)
           + (toUnload?.Sum(l => l.MaterialIDToDestination.Count) ?? 0);
 
         bool allHaveActive = true;
         TimeSpan totalActive = TimeSpan.Zero;
-        foreach (var l in loadFaces ?? [])
+        foreach (var l in toLoad ?? [])
         {
           if (l.ActiveOperationTime > TimeSpan.Zero)
           {
@@ -1827,10 +1831,10 @@ namespace BlackMaple.MachineFramework
         );
         RecordExplicitBasketCycleEnds(palletBasketCompletion, lulNum, timeUTC, logs, trans);
 
-        RecordLoadMaterialPaths(toLoad: loadFaces, trans: trans);
+        RecordLoadMaterialPaths(toLoad: toLoad, trans: trans);
 
         RecordLoadEnd(
-          toLoad: loadFaces,
+          toLoad: toLoad,
           lulNum: lulNum,
           pallet: pallet,
           totalElapsed: totalElapsed,

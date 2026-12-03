@@ -45,6 +45,7 @@ public sealed partial class MazakAcquisitionSpec
     var configuration = new MazakConfig
     {
       DBType = MazakDbType.MazakSmooth,
+      CsvLogSource = groupHasBoundary ? "west" : null,
       StartingPalletNumber = startingPallet,
       LoadStationNumbers = requireResolution ? [21, 22] : null,
       LoadStationsRequiringResolution = requireResolution ? [21] : [],
@@ -105,10 +106,72 @@ public sealed partial class MazakAcquisitionSpec
       FromPosition = "LS01",
       TargetPosition = "S01",
     };
+    var laterPallet = data.Pallets.Max(p => p.PalletNumber) + 1;
+    var laterInsightPallet = configuration.TranslatePalletNumber(laterPallet);
+    var laterUnload = pending with
+    {
+      ForeignID = "LG20261105-120000-001.csv",
+      TimeUTC = movement.TimeUTC.AddMinutes(1),
+      Pallet = laterPallet,
+      StationNumber = 2,
+    };
+    var laterLoad = laterUnload with
+    {
+      ForeignID = "LG20261105-120000-002.csv",
+      Code = LogCode.LoadEnd,
+    };
+    if (groupHasBoundary)
+    {
+      var laterPrevious = cell.Repository.AllocateMaterialID(
+        unique,
+        job.PartName,
+        job.Processes.Count
+      );
+      cell.Repository.RecordLoadUnloadComplete(
+        toLoad:
+        [
+          new MaterialToLoadOntoFace
+          {
+            MaterialIDs = [laterPrevious],
+            Process = 1,
+            Path = 1,
+            FaceNum = 1,
+            ActiveOperationTime = TimeSpan.Zero,
+          },
+        ],
+        previouslyLoaded: [],
+        toUnload: [],
+        previouslyUnloaded: [],
+        pallet: laterInsightPallet,
+        lulNum: 22,
+        totalElapsed: TimeSpan.Zero,
+        timeUTC: cell.Clock.Now.UtcDateTime.AddMinutes(-9),
+        externalQueues: ImmutableDictionary<string, string>.Empty
+      );
+      data = data with
+      {
+        Pallets = data
+          .Pallets.Append(
+            data.Pallets.First(p => p.PalletNumber == assignment.PalletNumber) with
+            {
+              PalletNumber = laterPallet,
+            }
+          )
+          .ToImmutableList(),
+        PalletSubStatuses = data
+          .PalletSubStatuses.Append(assignment with { PalletNumber = laterPallet })
+          .ToImmutableList(),
+        PalletPositions = data
+          .PalletPositions.Append(
+            new MazakPalletPositionRow { PalletNumber = laterPallet, PalletPosition = "S025" }
+          )
+          .ToImmutableList(),
+      };
+    }
     cell.Data = data with
     {
       Logs =
-        groupHasBoundary ? [pending, pendingLoad, movement]
+        groupHasBoundary ? [pending, pendingLoad, movement, laterUnload, laterLoad]
         : requireResolution ? [pending, pendingLoad]
         : [pending],
     };
@@ -127,6 +190,25 @@ public sealed partial class MazakAcquisitionSpec
       await Assert.That(queued.Location.CurrentQueue).IsEqualTo("castings");
       await Assert.That(cell.Repository.IsMaterialInQueue(raw)).IsTrue();
     }
+    if (groupHasBoundary)
+    {
+      var blocked = state.BlockedLoadResolution!;
+      await Assert.That(blocked.Controller).IsEqualTo("west");
+      await Assert.That(blocked.LoadStation).IsEqualTo(21);
+      await Assert.That(blocked.Pallet).IsEqualTo(pallet);
+      await Assert
+        .That(blocked.CsvFiles)
+        .IsEquivalentTo([pending.ForeignID, pendingLoad.ForeignID]);
+      await Assert.That(blocked.Reason).IsEqualTo("No verified source");
+      await Assert.That(receipt.CommittedLogWatermark).IsEmpty();
+      await Assert
+        .That(
+          state
+            .CurrentStatus.Material.Single(m => m.Location.PalletNum == laterInsightPallet)
+            .MaterialID
+        )
+        .IsEqualTo(-1L);
+    }
 
     // Current queue corrections contribute to a projection of retained controller tables, but
     // the incomplete batch must not revive the former pallet identity or process its events.
@@ -134,18 +216,20 @@ public sealed partial class MazakAcquisitionSpec
     var replacement = QueueRaw();
     var correctedHistory = cell.Repository.GetRecentLog(0).ToImmutableList();
     cell.Native.ClearReceivedCalls();
-    var rebuilt = BuildCurrentStatus.Build(
-      cell.Repository,
-      settings,
-      configuration,
-      state.AllData,
-      BuildCurrentStatus.FindMachineGroupName(cell.Repository),
-      state.PalletWithUnprocessedUnloads,
-      state.CurrentStatus.TimeOfCurrentStatusUTC
-    );
+    var rebuilt = synchronization.RebuildCurrentStatus(cell.Repository, state);
     await Assert
       .That(rebuilt.Material.Single(m => m.Location.PalletNum == pallet).MaterialID)
       .IsEqualTo(requireResolution ? -1L : replacement);
+    if (groupHasBoundary)
+    {
+      await Assert
+        .That(rebuilt.Material.Single(m => m.Location.PalletNum == laterInsightPallet).MaterialID)
+        .IsEqualTo(-1L);
+      var alarm = rebuilt.AlarmDetails!.Single(a => a.Code == "mazak-load-resolution-blocked");
+      await Assert.That(alarm.Message).Contains("west");
+      await Assert.That(alarm.Message).Contains(pendingLoad.ForeignID);
+      await Assert.That(alarm.Message).Contains("No verified source");
+    }
     await Assert
       .That(rebuilt.TimeOfCurrentStatusUTC)
       .IsEqualTo(state.CurrentStatus.TimeOfCurrentStatusUTC);
