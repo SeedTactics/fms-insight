@@ -69,6 +69,10 @@ namespace MazakMachineInterface
   {
     public required ImmutableList<long> MaterialIds { get; init; }
 
+    // Use the controller's confirmed quantity and route to track the pieces through quarantine.
+    // The resolver leaves MaterialIds empty for an unidentified load.
+    public bool TrackUnidentifiedMaterial { get; init; }
+
     // LOAD ProgramDetails: callers own key namespacing and must avoid framework-reserved keys.
     public ImmutableDictionary<string, string> AdditionalData { get; init; } =
       ImmutableDictionary<string, string>.Empty;
@@ -105,7 +109,7 @@ namespace MazakMachineInterface
       public PalletBasketLoadUnloadCompletion? BasketCompletion { get; init; }
     }
 
-    // Exact details were expected but unavailable. Log the reason and translate ordinarily.
+    // Exact details were expected but unavailable. A required load stays pending.
     public sealed record UnableToResolve(string Reason) : MazakLoadUnloadResolution;
   }
 
@@ -193,14 +197,22 @@ namespace MazakMachineInterface
     // Invoked once for a complete L/U chunk, before ordinary material selection can write anything.
     // The callback must only read the repository and supply a resolution; it must not write FMS or
     // close external occurrences. The translator commits; external reconciliation can observe it.
-    // NotApplicable preserves ordinary translation. UnableToResolve, exceptions and invalid
-    // resolutions log an error and fall back to ordinary translation so ingestion keeps moving.
-    // Basket transaction failures also fall back, unless the transaction already committed.
+    // In the default policy, missing, invalid, or unsuccessful resolutions retain ordinary
+    // translation. A station requiring resolution leaves an unrecorded load group pending.
     public Func<
       IRepository,
       MazakLoadUnloadContext,
       MazakLoadUnloadResolution
     >? ResolveLoadUnloadTransaction { get; init; }
+
+    // A load at one of these Insight stations must use an explicit resolution. A failed
+    // resolution leaves the CSV group pending and cannot select material from ordinary queues.
+    public ImmutableHashSet<int> LoadStationsRequiringResolution { get; init; } = [];
+
+    // Optional quiet periods keyed by Insight load station number. A fresh scan must confirm
+    // the same trailing CSV group after the period. Other stations wait for a later event.
+    public ImmutableDictionary<int, TimeSpan> TrailingLoadUnloadQuietPeriods { get; init; } =
+      ImmutableDictionary<int, TimeSpan>.Empty;
 
     // Optional integration guard while material handling still owns this pallet's outcome.
     // Receives the mapped Insight pallet number; null preserves normal reconciliation.

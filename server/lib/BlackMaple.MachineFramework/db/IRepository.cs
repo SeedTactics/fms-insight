@@ -802,6 +802,8 @@ namespace BlackMaple.MachineFramework
 
   public record MaterialToLoadOntoFace
   {
+    public const string UnidentifiedMaterialKey = "UnidentifiedMaterial";
+
     public required ImmutableList<long> MaterialIDs { get; init; }
     public required int FaceNum { get; init; }
     public required int Process { get; init; }
@@ -817,6 +819,19 @@ namespace BlackMaple.MachineFramework
       ImmutableDictionary<string, string>.Empty;
     public string ForeignID { get; init; } = null;
     public string OriginalMessage { get; init; } = null;
+
+    // Create tracking IDs and signal quarantine in the confirmed pallet load transaction.
+    // MaterialIDs must be empty when the source identity is unknown.
+    public UnidentifiedPalletLoad UnidentifiedMaterial { get; init; }
+  }
+
+  public sealed record UnidentifiedPalletLoad
+  {
+    public required string JobUnique { get; init; }
+    public required string PartName { get; init; }
+    public required int NumProcesses { get; init; }
+    public required int Quantity { get; init; }
+    public required string QuarantineQueue { get; init; }
   }
 
   public record UnloadDestination

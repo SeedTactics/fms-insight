@@ -1816,6 +1816,71 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
     }
 
     [Test]
+    public async Task RequiredLoadWaitsForExplicitResolutionAndTracksUnidentifiedMaterialOnce()
+    {
+      AddTestJob("owned-job", "owned-part", [Process(), Process(inputQueue: "thequeue")]);
+      var queued = jobLog.AllocateMaterialID("owned-job", "owned-part", 2);
+      jobLog.RecordAddMaterialToQueue(queued, 1, "thequeue", -1, null, "Test");
+      var resolve = false;
+      mazakCfg = mazakCfg with
+      {
+        LoadStationNumbers = [20],
+        LoadStationsRequiringResolution = [20],
+        ResolveLoadUnloadTransaction = (_, visit) =>
+          resolve
+            ? new MazakLoadUnloadResolution.Resolved
+            {
+              MaterialForLoads = ImmutableDictionary<string, MazakResolvedLoad>.Empty.Add(
+                visit.Loads.Single().ForeignId,
+                new MazakResolvedLoad { MaterialIds = [], TrackUnidentifiedMaterial = true }
+              ),
+              MaterialForUnloads = ImmutableDictionary<string, MazakResolvedUnload>.Empty,
+            }
+            : new MazakLoadUnloadResolution.UnableToResolve("Unsettled pallet handoff"),
+      };
+      var time = DateTime.UtcNow.AddHours(-1);
+      var load = LoadEndEvent(time, "owned-part", process: 2) with { ForeignID = "LG002" };
+      var pending = TranslateChunk(load, FollowingEvent(time));
+      await Assert.That(pending.PalletWithMostRecentEventAsLoadUnloadEnd).IsEqualTo(1);
+      await Assert.That(raisedByEvent).IsEmpty();
+      await Assert.That(jobLog.IsMaterialInQueue(queued)).IsTrue();
+      await Assert.That(jobLog.GetMaterialDetails(queued + 1)).IsNull();
+
+      resolve = true;
+      var notificationFailed = false;
+      _repoCfg.NewLogEntry += (_, _, _) =>
+      {
+        if (!notificationFailed)
+        {
+          notificationFailed = true;
+          throw new InvalidOperationException("Post-commit notification failure");
+        }
+      };
+      TranslateChunk(load, FollowingEvent(time));
+      await Assert.That(notificationFailed).IsTrue();
+      await Assert.That(raisedByEvent.Select(e => e.ForeignID)).IsEquivalentTo(["LG002", "LG003"]);
+      var receipt = jobLog.MostRecentLogEntryForForeignID(load.ForeignID);
+      var tracking = receipt.Material.Single().MaterialID;
+      await Assert.That(tracking).IsEqualTo(queued + 1);
+      await Assert
+        .That(receipt.ProgramDetails[MaterialToLoadOntoFace.UnidentifiedMaterialKey])
+        .IsEqualTo("1");
+      await Assert.That(jobLog.IsMaterialInQueue(queued)).IsTrue();
+      await Assert.That(jobLog.GetMaterialDetails(tracking + 1)).IsNull();
+      await Assert
+        .That(
+          jobLog
+            .GetLogForMaterial(tracking)
+            .Single(e => e.LogType == LogType.SignalQuarantine)
+            .LocationName
+        )
+        .IsEqualTo(settings.QuarantineQueue);
+      var summary = jobLog.GetJobProductionSummary("owned-job");
+      await Assert.That(summary.AutomationEntryMaterialIds).IsEmpty();
+      await Assert.That(summary.LastLoadUnloadTime).IsEqualTo(receipt.EndTimeUTC);
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task CommittedExactLoadIsNotRepeatedWhenRepositoryNotificationThrows(

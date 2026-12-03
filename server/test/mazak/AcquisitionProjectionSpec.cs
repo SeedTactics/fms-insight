@@ -14,10 +14,14 @@ namespace BlackMaple.FMSInsight.Mazak.Tests;
 public sealed partial class MazakAcquisitionSpec
 {
   [Test]
-  [Arguments(1)]
-  [Arguments(101)]
+  [Arguments(1, false, false, Categories = ["default"])]
+  [Arguments(101, false, false, Categories = ["default-offset"])]
+  [Arguments(101, true, false, Categories = ["strict-trailing"])]
+  [Arguments(101, true, true, Categories = ["strict-refused"])]
   public async Task PendingLoadUnloadProjectionRetainsItsPalletAndCurrentQueueFacts(
-    int startingPallet
+    int startingPallet,
+    bool requireResolution,
+    bool groupHasBoundary
   )
   {
     using var cell = new Cell();
@@ -42,9 +46,15 @@ public sealed partial class MazakAcquisitionSpec
     {
       DBType = MazakDbType.MazakSmooth,
       StartingPalletNumber = startingPallet,
+      LoadStationNumbers = requireResolution ? [21, 22] : null,
+      LoadStationsRequiringResolution = requireResolution ? [21] : [],
+      ResolveLoadUnloadTransaction = requireResolution
+        ? (_, _) => new MazakLoadUnloadResolution.UnableToResolve("No verified source")
+        : null,
     };
-    var settings = new FMSSettings();
+    var settings = new FMSSettings { QuarantineQueue = "quarantine" };
     settings.Queues["castings"] = new QueueInfo();
+    settings.Queues["quarantine"] = new QueueInfo();
     var pallet = configuration.TranslatePalletNumber(assignment.PalletNumber);
     var previous = cell.Repository.AllocateMaterialID(unique, job.PartName, job.Processes.Count);
     cell.Repository.RecordLoadUnloadComplete(
@@ -83,7 +93,25 @@ public sealed partial class MazakAcquisitionSpec
       JobPartName = job.PartName,
       FixedQuantity = 1,
     };
-    cell.Data = data with { Logs = [pending] };
+    var pendingLoad = pending with
+    {
+      Code = LogCode.LoadEnd,
+      ForeignID = "LG20261105-115800-002.csv",
+    };
+    var movement = cell.End with
+    {
+      Code = LogCode.PalletMoveComplete,
+      Pallet = assignment.PalletNumber,
+      FromPosition = "LS01",
+      TargetPosition = "S01",
+    };
+    cell.Data = data with
+    {
+      Logs =
+        groupHasBoundary ? [pending, pendingLoad, movement]
+        : requireResolution ? [pending, pendingLoad]
+        : [pending],
+    };
     using var synchronization = new MazakSync(cell.Native, settings, configuration, cell.Clock);
     var acquired = synchronization.AcquireCellState("");
     var receipt = synchronization.ReconcileCellState(cell.Repository, acquired);
@@ -92,7 +120,13 @@ public sealed partial class MazakAcquisitionSpec
     await Assert.That(state.StoppedBecauseRecentLogEvent).IsTrue();
     await Assert
       .That(state.CurrentStatus.Material.Single(m => m.Location.PalletNum == pallet).MaterialID)
-      .IsEqualTo(raw);
+      .IsEqualTo(requireResolution ? -1L : raw);
+    if (requireResolution)
+    {
+      var queued = state.CurrentStatus.Material.Single(m => m.MaterialID == raw);
+      await Assert.That(queued.Location.CurrentQueue).IsEqualTo("castings");
+      await Assert.That(cell.Repository.IsMaterialInQueue(raw)).IsTrue();
+    }
 
     // Current queue corrections contribute to a projection of retained controller tables, but
     // the incomplete batch must not revive the former pallet identity or process its events.
@@ -111,7 +145,7 @@ public sealed partial class MazakAcquisitionSpec
     );
     await Assert
       .That(rebuilt.Material.Single(m => m.Location.PalletNum == pallet).MaterialID)
-      .IsEqualTo(replacement);
+      .IsEqualTo(requireResolution ? -1L : replacement);
     await Assert
       .That(rebuilt.TimeOfCurrentStatusUTC)
       .IsEqualTo(state.CurrentStatus.TimeOfCurrentStatusUTC);

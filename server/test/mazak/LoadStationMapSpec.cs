@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Threading.Tasks;
+using BlackMaple.MachineFramework;
 using MazakMachineInterface;
 using Microsoft.Extensions.Configuration;
+using NSubstitute;
 
 namespace BlackMaple.FMSInsight.Mazak.Tests;
 
@@ -47,5 +49,58 @@ public class LoadStationMapSpec
           new MazakConfig { DBType = MazakDbType.MazakSmooth, LoadStationNumbers = numbers }
         )
         .Throws<ArgumentException>();
+  }
+
+  [Test]
+  public async Task StationPoliciesRejectMissingResolverAndUnmappedStations()
+  {
+    var native = Substitute.For<IMazakDB>();
+    var settings = new FMSSettings();
+    var valid = new MazakConfig
+    {
+      DBType = MazakDbType.MazakSmooth,
+      LoadStationNumbers = [10, 30],
+      LoadStationsRequiringResolution = [30],
+      ResolveLoadUnloadTransaction = (_, _) => new MazakLoadUnloadResolution.NotApplicable(),
+      TrailingLoadUnloadQuietPeriods = ImmutableDictionary<int, TimeSpan>.Empty.Add(
+        30,
+        TimeSpan.FromSeconds(15)
+      ),
+    };
+    foreach (
+      var invalid in new[]
+      {
+        valid with
+        {
+          ResolveLoadUnloadTransaction = null,
+        },
+        valid with
+        {
+          LoadStationsRequiringResolution = [2],
+        },
+        valid with
+        {
+          LoadStationNumbers = null,
+          LoadStationsRequiringResolution = [0],
+        },
+        valid with
+        {
+          TrailingLoadUnloadQuietPeriods = ImmutableDictionary<int, TimeSpan>.Empty.Add(
+            2,
+            TimeSpan.FromSeconds(15)
+          ),
+        },
+        valid with
+        {
+          TrailingLoadUnloadQuietPeriods = ImmutableDictionary<int, TimeSpan>.Empty.Add(
+            30,
+            TimeSpan.Zero
+          ),
+        },
+      }
+    )
+      await Assert.That(() => new MazakSync(native, settings, invalid)).Throws<ArgumentException>();
+
+    using var sync = new MazakSync(native, settings, valid);
   }
 }

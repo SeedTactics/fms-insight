@@ -69,6 +69,62 @@ public sealed class JobProductionSummarySpec
       Face = 1,
     };
 
+  [Test]
+  public async Task UnidentifiedPartialLoadCarriesTrackingIdsThroughPalletCompletion()
+  {
+    using var config = RepositoryConfig.InitializeMemoryDB(null, Guid.NewGuid());
+    using var db = config.OpenConnection();
+    var time = DateTime.UtcNow;
+    var known = db.AllocateMaterialID("job", "part", 2);
+    var face = new MaterialToLoadOntoFace
+    {
+      FaceNum = 1,
+      Process = 2,
+      Path = 1,
+      ActiveOperationTime = TimeSpan.Zero,
+      MaterialIDs = [],
+      UnidentifiedMaterial = new()
+      {
+        JobUnique = "job",
+        PartName = "part",
+        NumProcesses = 2,
+        Quantity = 2,
+        QuarantineQueue = "quarantine",
+      },
+      ForeignID = "confirmed-load",
+    };
+    var logs = db.RecordPartialLoadUnload([face], [], 1, 1, TimeSpan.Zero, time, null).ToList();
+    var load = logs.Single(e => e is { LogType: LogType.LoadUnloadCycle, Result: "LOAD" });
+    var ids = load.Material.Select(m => m.MaterialID).ToArray();
+    await Assert.That(ids.Distinct().Count()).IsEqualTo(2);
+    await Assert
+      .That(load.ProgramDetails[MaterialToLoadOntoFace.UnidentifiedMaterialKey])
+      .IsEqualTo("1");
+    await Assert
+      .That(
+        logs.Where(e => e.LogType == LogType.SignalQuarantine && e.LocationName == "quarantine")
+          .Select(e => e.Material.Single().MaterialID)
+      )
+      .IsEquivalentTo(ids);
+    db.RecordLoadUnloadComplete(
+      toLoad: [],
+      previouslyLoaded: ids.Select(id => Material(id, 2)).ToList(),
+      toUnload: [],
+      previouslyUnloaded: [],
+      lulNum: 1,
+      pallet: 1,
+      totalElapsed: TimeSpan.Zero,
+      timeUTC: time.AddMinutes(1),
+      externalQueues: null
+    );
+    PalletUnload(db, ids, 2, time.AddMinutes(5));
+    PalletLoad(db, [known], 2, time.AddMinutes(6));
+    PalletUnload(db, [known], 2, time.AddMinutes(10));
+    var summary = db.GetJobProductionSummary("job");
+    await Assert.That(summary.AutomationEntryMaterialIds).IsEquivalentTo([known]);
+    await Assert.That(summary.Completed[(2, 1)]).IsEqualTo(1);
+  }
+
   private static void PalletLoad(IRepository db, long[] ids, int process, DateTime time) =>
     db.RecordLoadUnloadComplete(
         toLoad:

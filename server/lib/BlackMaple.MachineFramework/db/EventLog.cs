@@ -540,17 +540,26 @@ namespace BlackMaple.MachineFramework
       using var cmd = _connection.CreateCommand();
       cmd.Transaction = trans;
       cmd.CommandText =
-        "SELECT s.StationLoc, s.TimeUTC, s.Result, sm.MaterialID, sm.Process, mp.Path "
-        + "FROM matdetails m "
+        // Establish identity once per piece in this job, even when it has many machining events.
+        "WITH job_material AS MATERIALIZED (SELECT m.MaterialID, NOT EXISTS ("
+        + "SELECT 1 FROM stations_mat source "
+        + "JOIN program_details d ON d.Counter = source.Counter AND d.Key = $unidentified AND d.Value = '1' "
+        + "JOIN stations load ON load.Counter = source.Counter "
+        + "WHERE source.MaterialID = m.MaterialID AND load.StationLoc = $pallet AND load.Start = 0 AND load.Result = 'LOAD'"
+        + ") AS Identified FROM matdetails m WHERE m.UniqueStr = $uniq) "
+        + "SELECT s.StationLoc, s.TimeUTC, s.Result, sm.MaterialID, sm.Process, mp.Path, m.Identified "
+        + "FROM job_material m "
         + "JOIN stations_mat sm ON sm.MaterialID = m.MaterialID "
         + "JOIN stations s ON s.Counter = sm.Counter "
         + "LEFT JOIN mat_path_details mp ON mp.MaterialID = sm.MaterialID AND mp.Process = sm.Process "
-        + "WHERE m.UniqueStr = $uniq AND (s.Start = 0 OR s.StationLoc = $machine) "
+        + "WHERE (s.Start = 0 OR s.StationLoc = $machine) "
         + "AND s.StationLoc IN ($pallet, $basket, $machine)";
       cmd.Parameters.Add("uniq", SqliteType.Text).Value = jobUnique;
       cmd.Parameters.Add("pallet", SqliteType.Integer).Value = (int)LogType.LoadUnloadCycle;
       cmd.Parameters.Add("basket", SqliteType.Integer).Value = (int)LogType.BasketLoadUnload;
       cmd.Parameters.Add("machine", SqliteType.Integer).Value = (int)LogType.MachineCycle;
+      cmd.Parameters.Add("$unidentified", SqliteType.Text).Value =
+        MaterialToLoadOntoFace.UnidentifiedMaterialKey;
 
       var entryIds = ImmutableHashSet.CreateBuilder<long>();
       var completed = ImmutableDictionary.CreateBuilder<(int Process, int Path), int>();
@@ -564,14 +573,18 @@ namespace BlackMaple.MachineFramework
         var result = reader.GetString(2);
         var materialId = reader.GetInt64(3);
         var process = reader.GetInt32(4);
+        var verifiedIdentity = reader.GetBoolean(6);
 
         // Actual machining establishes entry even when its preceding LOAD was unavailable.
         // This preserves the existing translator's exact-identity recovery without a synthetic
         // load event or renewed raw demand. A pallet UNLOAD also proves prior entry.
         if (
-          type == LogType.MachineCycle
-          || type == LogType.LoadUnloadCycle && result == "UNLOAD"
-          || result == "LOAD" && (type == LogType.LoadUnloadCycle || process == 1)
+          verifiedIdentity
+          && (
+            type == LogType.MachineCycle
+            || type == LogType.LoadUnloadCycle && result == "UNLOAD"
+            || result == "LOAD" && (type == LogType.LoadUnloadCycle || process == 1)
+          )
         )
           entryIds.Add(materialId);
 
@@ -585,9 +598,12 @@ namespace BlackMaple.MachineFramework
         {
           if (lastUnload == null || time > lastUnload.Value)
             lastUnload = time;
-          var path = reader.IsDBNull(5) ? 1 : reader.GetInt32(5);
-          var key = (Process: process, Path: path);
-          completed[key] = completed.GetValueOrDefault(key) + 1;
+          if (verifiedIdentity)
+          {
+            var path = reader.IsDBNull(5) ? 1 : reader.GetInt32(5);
+            var key = (Process: process, Path: path);
+            completed[key] = completed.GetValueOrDefault(key) + 1;
+          }
         }
       }
 
@@ -1755,16 +1771,17 @@ namespace BlackMaple.MachineFramework
           ValidateBasketContentsChanges(contentsOperation, basketTransaction);
 
         var logs = new List<LogEntry>();
+        var loadFaces = AllocateUnidentifiedPalletLoads(toLoad, trans);
 
         // calculate total active time and total material count to be able
         // to split the totalElpased up
         var totMatCnt =
-          (toLoad?.Sum(l => l.MaterialIDs.Count) ?? 0)
+          (loadFaces?.Sum(l => l.MaterialIDs.Count) ?? 0)
           + (toUnload?.Sum(l => l.MaterialIDToDestination.Count) ?? 0);
 
         bool allHaveActive = true;
         TimeSpan totalActive = TimeSpan.Zero;
-        foreach (var l in toLoad ?? [])
+        foreach (var l in loadFaces ?? [])
         {
           if (l.ActiveOperationTime > TimeSpan.Zero)
           {
@@ -1810,10 +1827,10 @@ namespace BlackMaple.MachineFramework
         );
         RecordExplicitBasketCycleEnds(palletBasketCompletion, lulNum, timeUTC, logs, trans);
 
-        RecordLoadMaterialPaths(toLoad: toLoad, trans: trans);
+        RecordLoadMaterialPaths(toLoad: loadFaces, trans: trans);
 
         RecordLoadEnd(
-          toLoad: toLoad,
+          toLoad: loadFaces,
           lulNum: lulNum,
           pallet: pallet,
           totalElapsed: totalElapsed,
@@ -2272,16 +2289,17 @@ namespace BlackMaple.MachineFramework
           ValidateBasketContentsChanges(contentsOperation, basketTransaction);
 
         var logs = new List<LogEntry>();
+        var loadFaces = AllocateUnidentifiedPalletLoads(toLoad, trans);
 
         // calculate total active time and total material count to be able
         // to split the totalElpased up
         var totMatCnt =
-          (toLoad?.Sum(l => l.MaterialIDs.Count) ?? 0)
+          (loadFaces?.Sum(l => l.MaterialIDs.Count) ?? 0)
           + (toUnload?.Sum(l => l.MaterialIDToDestination.Count) ?? 0);
 
         bool allHaveActive = true;
         TimeSpan totalActive = TimeSpan.Zero;
-        foreach (var l in toLoad ?? [])
+        foreach (var l in loadFaces ?? [])
         {
           if (l.ActiveOperationTime > TimeSpan.Zero)
           {
@@ -2349,10 +2367,10 @@ namespace BlackMaple.MachineFramework
 
         RecordExplicitBasketCycleEnds(palletBasketCompletion, lulNum, timeUTC, logs, trans);
 
-        RecordLoadMaterialPaths(toLoad: toLoad, trans: trans);
+        RecordLoadMaterialPaths(toLoad: loadFaces, trans: trans);
 
         var allLoad = (previouslyLoaded ?? []).Concat(
-          (toLoad ?? []).SelectMany(l =>
+          (loadFaces ?? []).SelectMany(l =>
             l.MaterialIDs.Select(mid => new EventLogMaterial()
             {
               MaterialID = mid,
@@ -2374,7 +2392,7 @@ namespace BlackMaple.MachineFramework
         }
 
         RecordLoadEnd(
-          toLoad: toLoad,
+          toLoad: loadFaces,
           lulNum: lulNum,
           pallet: pallet,
           totalElapsed: totalElapsed,
@@ -2409,6 +2427,53 @@ namespace BlackMaple.MachineFramework
       }
 
       return newLogs;
+    }
+
+    private IReadOnlyList<MaterialToLoadOntoFace> AllocateUnidentifiedPalletLoads(
+      IReadOnlyList<MaterialToLoadOntoFace> faces,
+      IDbTransaction trans
+    ) =>
+      faces?.Any(face => face.UnidentifiedMaterial is not null) == true
+        ? faces.Select(face => AllocateUnidentifiedPalletLoad(face, trans)).ToImmutableList()
+        : faces;
+
+    private MaterialToLoadOntoFace AllocateUnidentifiedPalletLoad(
+      MaterialToLoadOntoFace face,
+      IDbTransaction trans
+    )
+    {
+      if (face.UnidentifiedMaterial is not { } unidentified)
+        return face;
+      if (string.IsNullOrWhiteSpace(unidentified.QuarantineQueue))
+        throw new ArgumentException("An unidentified load requires a quarantine queue.");
+      if (
+        !face.MaterialIDs.IsEmpty
+        || unidentified.Quantity <= 0
+        || string.IsNullOrWhiteSpace(unidentified.JobUnique)
+        || string.IsNullOrWhiteSpace(unidentified.PartName)
+        || face.Process <= 0
+        || face.Process > unidentified.NumProcesses
+        || face.Path is not > 0
+      )
+        throw new ArgumentException("An unidentified load requires a quantity and job route.");
+      return face with
+      {
+        MaterialIDs = Enumerable
+          .Range(0, unidentified.Quantity)
+          .Select(_ =>
+            AllocateMaterialID(
+              trans,
+              unidentified.JobUnique,
+              unidentified.PartName,
+              unidentified.NumProcesses
+            )
+          )
+          .ToImmutableList(),
+        AdditionalData = face.AdditionalData.SetItem(
+          MaterialToLoadOntoFace.UnidentifiedMaterialKey,
+          "1"
+        ),
+      };
     }
 
     public IEnumerable<LogEntry> RecordBasketStationOperation(
@@ -3274,6 +3339,26 @@ namespace BlackMaple.MachineFramework
         foreach (var detail in face.AdditionalData ?? ImmutableDictionary<string, string>.Empty)
           loadLog.ProgramDetails.Add(detail.Key, detail.Value ?? "");
         logs.Add(AddLogEntry(trans, loadLog, face.ForeignID, face.OriginalMessage));
+        if (face.UnidentifiedMaterial is { } unidentified)
+        {
+          foreach (var material in loadLog.Material)
+            logs.Add(
+              AddLogEntry(
+                trans,
+                QuarantineSignal(
+                  material,
+                  pallet,
+                  unidentified.QuarantineQueue,
+                  operatorName: null,
+                  reason: "Material identity unknown at pallet load",
+                  timeUTC: loadLog.EndTimeUTC,
+                  extraData: null
+                ),
+                null,
+                null
+              )
+            );
+        }
       }
     }
 
@@ -4125,6 +4210,32 @@ namespace BlackMaple.MachineFramework
       string foreignId = null,
       string originalMessage = null,
       ImmutableDictionary<string, string> extraData = null
+    ) =>
+      AddEntryInTransaction(trans =>
+        AddLogEntry(
+          trans,
+          QuarantineSignal(
+            mat,
+            pallet,
+            queue,
+            operatorName,
+            reason,
+            timeUTC ?? DateTime.UtcNow,
+            extraData
+          ),
+          foreignId,
+          originalMessage
+        )
+      );
+
+    private static NewEventLogEntry QuarantineSignal(
+      EventLogMaterial mat,
+      int pallet,
+      string queue,
+      string operatorName,
+      string reason,
+      DateTime timeUTC,
+      ImmutableDictionary<string, string> extraData
     )
     {
       var log = new NewEventLogEntry()
@@ -4136,7 +4247,7 @@ namespace BlackMaple.MachineFramework
         LocationNum = -1,
         Program = "QuarantineAfterUnload",
         StartOfCycle = false,
-        EndTimeUTC = timeUTC ?? DateTime.UtcNow,
+        EndTimeUTC = timeUTC,
         Result = "QuarantineAfterUnload",
       };
 
@@ -4150,7 +4261,7 @@ namespace BlackMaple.MachineFramework
       {
         log.ProgramDetails["note"] = reason;
       }
-      return AddEntryInTransaction(trans => AddLogEntry(trans, log, foreignId, originalMessage));
+      return log;
     }
 
     public LogEntry RecordGeneralMessage(

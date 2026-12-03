@@ -226,6 +226,20 @@ namespace MazakMachineInterface
       //Now add pallets
       var palletsByName = ImmutableDictionary.CreateBuilder<int, PalletStatus>();
       var material = ImmutableList.CreateBuilder<InProcessMaterial>();
+      // Until a required load has a receipt, only the controller's physical quantity is known.
+      // Use the pending pallet and retained CSV acquisition for the same result on a status rebuild.
+      var facesRequiringResolution =
+        !mazakCfg.LoadStationsRequiringResolution.IsEmpty
+        && palletWithUnprocessedUnloads is { } pendingPallet
+        && mazakData is MazakAllDataAndLogs { Logs: { } pendingLogs }
+          ? pendingLogs
+            .Where(e =>
+              mazakCfg.TranslatePalletNumber(e.Pallet) == pendingPallet
+              && LogTranslation.RequiresLoadResolution(mazakCfg, e)
+            )
+            .Select(e => e.Process)
+            .ToImmutableHashSet()
+          : ImmutableHashSet<int>.Empty;
       var palOnHold = mazakData
         .PalletStatuses?.GroupBy(p => p.PalletNumber)
         .ToDictionary(g => mazakCfg.TranslatePalletNumber(g.Key), g => g.Any(p => p.IsOnHold > 0));
@@ -286,15 +300,11 @@ namespace MazakMachineInterface
               ? splitFP
               : palSub.PartProcessNumber;
 
+            var pending = palletWithUnprocessedUnloads == palName;
             var matIDs = new Queue<long>(
-              FindMatIDsFromOldCycles(
-                oldCycles,
-                palletWithUnprocessedUnloads == palName,
-                job,
-                palFmsProc,
-                jobDB,
-                removals
-              )
+              pending && facesRequiringResolution.Contains(palSub.PartProcessNumber)
+                ? []
+                : FindMatIDsFromOldCycles(oldCycles, pending, job, palFmsProc, jobDB, removals)
             );
 
             for (int i = 1; i <= palSub.FixQuantity; i++)

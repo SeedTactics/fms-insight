@@ -50,6 +50,7 @@ namespace MazakMachineInterface
     private readonly MazakConfig mazakConfig;
     private readonly ImmutableList<ToolPocketRow> tools;
     private readonly DateTime? observationTimeUtc;
+    private readonly Func<IReadOnlyList<LogEntry>, bool> closeTrailingLoadUnload;
 
     private LogTranslation(
       IRepository repo,
@@ -59,7 +60,8 @@ namespace MazakMachineInterface
       Action<LogChunk> onMazakLog,
       MazakConfig mazakConfig,
       ImmutableList<ToolPocketRow> tools,
-      DateTime? observationTimeUtc
+      DateTime? observationTimeUtc,
+      Func<IReadOnlyList<LogEntry>, bool> closeTrailingLoadUnload
     )
     {
       this.repo = repo;
@@ -70,6 +72,7 @@ namespace MazakMachineInterface
       this.mazakConfig = mazakConfig;
       this.tools = tools;
       this.observationTimeUtc = observationTimeUtc;
+      this.closeTrailingLoadUnload = closeTrailingLoadUnload;
     }
 
     public static HandleEventResult HandleEvents(
@@ -81,6 +84,29 @@ namespace MazakMachineInterface
       MazakConfig mazakConfig,
       ImmutableList<ToolPocketRow> tools,
       DateTime? observationTimeUtc = null
+    ) =>
+      HandleEvents(
+        repo,
+        mazakData,
+        machGroupName,
+        fmsSettings,
+        onMazakLog,
+        mazakConfig,
+        tools,
+        observationTimeUtc,
+        closeTrailingLoadUnload: null
+      );
+
+    internal static HandleEventResult HandleEvents(
+      IRepository repo,
+      MazakAllDataAndLogs mazakData,
+      string machGroupName,
+      FMSSettings fmsSettings,
+      Action<LogChunk> onMazakLog,
+      MazakConfig mazakConfig,
+      ImmutableList<ToolPocketRow> tools,
+      DateTime? observationTimeUtc,
+      Func<IReadOnlyList<LogEntry>, bool> closeTrailingLoadUnload
     )
     {
       // Use the repository key throughout translation, including the resolver's receipt lookups.
@@ -101,7 +127,8 @@ namespace MazakMachineInterface
         onMazakLog: onMazakLog,
         mazakConfig: mazakConfig,
         tools: tools,
-        observationTimeUtc: observationTimeUtc
+        observationTimeUtc: observationTimeUtc,
+        closeTrailingLoadUnload: closeTrailingLoadUnload
       );
       return t.Process();
     }
@@ -146,7 +173,7 @@ namespace MazakMachineInterface
       public int? PalletForFinalLULEvents { get; init; }
     }
 
-    private static IEnumerable<LogChunk> ChunkLulEvents(IEnumerable<LogEntry> entries)
+    private IEnumerable<LogChunk> ChunkLulEvents(IEnumerable<LogEntry> entries)
     {
       // We want to group the LoadEnd and UnloadEnd events together since Mazak creates
       // one event per process/face. Mazak generates the logs serially and always seems to
@@ -197,10 +224,10 @@ namespace MazakMachineInterface
 
       if (curChunk.Count > 0)
       {
-        // If the most recent event is a LUL, we may be reading the logs in the middle of
-        // Mazak writing them out.  In this case, don't process the events and leave them
-        // on disk for the next time we read the logs.
-        yield return new LogChunk() { PalletForFinalLULEvents = curChunk[0].Pallet };
+        // A backend can opt into another boundary when a fresh scan confirms a quiet group.
+        yield return closeTrailingLoadUnload?.Invoke(curChunk) == true
+          ? new LogChunk() { LulEndChunk = curChunk }
+          : new LogChunk() { PalletForFinalLULEvents = curChunk[0].Pallet };
       }
     }
 
@@ -221,6 +248,11 @@ namespace MazakMachineInterface
           catch (Exception ex)
           {
             Log.Error(ex, "Error translating log event at time {t}", e.LulEndChunk[0].TimeUTC);
+            if (RequiresLoadResolution(e.LulEndChunk))
+            {
+              palForFinalEvts = e.LulEndChunk[0].Pallet;
+              break;
+            }
           }
         }
         else if (e.NonLulEndEvt != null)
@@ -267,6 +299,7 @@ namespace MazakMachineInterface
     {
       int pallet = mazakConfig.TranslatePalletNumber(es[0].Pallet);
       int loadStation = mazakConfig.TranslateLoadStationNumber(es[0].StationNumber);
+      var requiresResolution = RequiresLoadResolution(es);
       var cycle = pallet >= 1 ? repo.CurrentPalletLog(pallet) : [];
       ImmutableList<MaterialToLoadOntoFace> exactLoads = null;
       ImmutableList<MaterialToUnloadFromFace> exactUnloads = null;
@@ -287,15 +320,18 @@ namespace MazakMachineInterface
           }
           else if (resolution is not MazakLoadUnloadResolution.NotApplicable)
           {
+            var reason = (resolution as MazakLoadUnloadResolution.UnableToResolve)?.Reason
+              ?? "Missing resolution";
+            if (requiresResolution)
+              throw new InvalidOperationException(reason);
             Log.Error(
               "Unable to resolve exact Mazak L/U {ForeignId}: {Reason}. Using ordinary translation.",
               es[0].ForeignID,
-              (resolution as MazakLoadUnloadResolution.UnableToResolve)?.Reason
-                ?? "Missing resolution"
+              reason
             );
           }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!requiresResolution)
         {
           Log.Error(
             ex,
@@ -335,6 +371,8 @@ namespace MazakMachineInterface
             );
             return;
           }
+          if (requiresResolution)
+            throw;
           Log.Error(
             ex,
             "Exact Mazak L/U {ForeignId} did not commit. Using ordinary translation.",
@@ -343,6 +381,8 @@ namespace MazakMachineInterface
         }
       }
 
+      if (requiresResolution)
+        throw new InvalidOperationException("This station requires an explicit load resolution.");
       RecordLoadUnload(FindMatToLoad(es, cycle), FindMatToUnload(es, cycle), null);
 
       void RecordLoadUnload(
@@ -370,6 +410,20 @@ namespace MazakMachineInterface
         );
       }
     }
+
+    private bool RequiresLoadResolution(IReadOnlyList<LogEntry> es) =>
+      !mazakConfig.LoadStationsRequiringResolution.IsEmpty
+      && es.Any(e => RequiresLoadResolution(mazakConfig, e));
+
+    internal static bool RequiresLoadResolution(MazakConfig config, LogEntry e) =>
+      e.Code == LogCode.LoadEnd
+      && (
+        config.LoadStationNumbers is not { } stations
+        || e.StationNumber > 0 && e.StationNumber <= stations.Count
+      )
+      && config.LoadStationsRequiringResolution.Contains(
+        config.TranslateLoadStationNumber(e.StationNumber)
+      );
 
     private MazakLoadUnloadContext LoadUnloadContext(
       IReadOnlyList<LogEntry> events,
@@ -446,7 +500,8 @@ namespace MazakMachineInterface
           exact.MaterialForUnloads[face.ForeignId]
           ?? throw new InvalidOperationException("Resolved unload must not be null.");
         var destinations = resolved.MaterialIDToDestination;
-        ValidateOwnedMaterial(face, destinations?.Keys.ToImmutableList());
+        var job = ValidateFaceRoute(face);
+        ValidateOwnedMaterial(face, destinations?.Keys.ToImmutableList(), job);
         if (
           destinations.Keys.Any(id =>
             !onPallet.TryGetValue(id, out var mat)
@@ -459,7 +514,6 @@ namespace MazakMachineInterface
             "Resolved unload material must belong to the current pallet face and process."
           );
         unloaded = unloaded.Union(destinations.Keys);
-        var job = GetJob(face.JobUnique);
         toUnload.Add(
           new MaterialToUnloadFromFace
           {
@@ -502,7 +556,14 @@ namespace MazakMachineInterface
           exact.MaterialForLoads[face.ForeignId]
           ?? throw new InvalidOperationException("Resolved load must not be null.");
         var ids = resolved.MaterialIds;
-        ValidateOwnedMaterial(face, ids);
+        var job = ValidateFaceRoute(face);
+        if (resolved.TrackUnidentifiedMaterial)
+        {
+          if (ids is null || !ids.IsEmpty)
+            throw new InvalidOperationException("An unidentified load cannot select material IDs.");
+        }
+        else
+          ValidateOwnedMaterial(face, ids, job);
         if (
           ids.Any(loaded.Contains)
           || ids.Any(id => onPallet.ContainsKey(id) && !unloaded.Contains(id))
@@ -521,18 +582,24 @@ namespace MazakMachineInterface
             Process = face.Process,
             Path = face.Path,
             ForeignID = face.ForeignId,
-            ActiveOperationTime = CalculateActiveLoadTime(
-              GetJob(face.JobUnique),
-              face.Process,
-              face.Quantity
-            ),
+            ActiveOperationTime = CalculateActiveLoadTime(job, face.Process, face.Quantity),
+            UnidentifiedMaterial = resolved.TrackUnidentifiedMaterial
+              ? new UnidentifiedPalletLoad
+              {
+                JobUnique = face.JobUnique,
+                PartName = face.PartName,
+                NumProcesses = job.Processes.Count,
+                Quantity = face.Quantity,
+                QuarantineQueue = fmsSettings.QuarantineQueue,
+              }
+              : null,
           }
         );
       }
       return (toLoad.ToImmutable(), toUnload.ToImmutable());
     }
 
-    private void ValidateOwnedMaterial(MazakLoadUnloadFace face, ImmutableList<long> ids)
+    private Job ValidateFaceRoute(MazakLoadUnloadFace face)
     {
       var job = string.IsNullOrEmpty(face.JobUnique) ? null : GetJob(face.JobUnique);
       if (
@@ -542,10 +609,14 @@ namespace MazakMachineInterface
         || face.Process > job.Processes.Count
         || face.Path <= 0
         || face.Path > job.Processes[face.Process - 1].Paths.Count
-        || ids == null
-        || ids.Count != face.Quantity
-        || ids.Distinct().Count() != ids.Count
       )
+        throw new InvalidOperationException("Resolved material must have a known job route.");
+      return job;
+    }
+
+    private void ValidateOwnedMaterial(MazakLoadUnloadFace face, ImmutableList<long> ids, Job job)
+    {
+      if (ids == null || ids.Count != face.Quantity || ids.Distinct().Count() != ids.Count)
         throw new InvalidOperationException(
           "Resolved material must match the raw face quantity and a known job route."
         );
