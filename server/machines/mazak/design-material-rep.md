@@ -64,13 +64,17 @@ using its queue and pallet history or an integration's exact load/unload resolve
 can leave the identities uncertain even when Mazak reported the physical transfer.
 
 The reader groups related end records for a pallet visit so elapsed time can be distributed across
-the operations. By default, a trailing group waits for a later event. A backend can configure a
-quiet interval for an individual Insight load station. Mazak publishes the face CSVs together at
-visit completion. A padded interval and a fresh scan let that batch settle. The interval starts when
-a scan first sees the group. An empty scan starts no interval, and a new file in the group restarts
-it. Each record describes one whole-set transfer and corresponds to one Insight load or unload
-event. The filename identifies the event within the controller that emitted it.
-[CSV reader](db/LogCSV.cs) · [Visit translation](sync/LogTranslation.cs)
+the operations. By default, a trailing group waits for a later event. Mazak prioritizes clearing the
+load station, so when the cart is idle a move-start event usually follows within a few seconds, even
+if the pallet is headed to a holding stand. When the cart is busy, its next dropoff event can close
+the group even if it involves another pallet.
+
+A backend can configure a quiet interval for an individual Insight load station. Mazak publishes the
+face CSVs together at visit completion. A padded interval and a fresh scan let that batch settle.
+The interval starts when a scan first sees the group. An empty scan starts no interval, and a new
+file in the group restarts it. Each record describes one whole-set transfer and corresponds to one
+Insight load or unload event. The filename identifies the event within the controller that emitted
+it. [CSV reader](db/LogCSV.cs) · [Visit translation](sync/LogTranslation.cs)
 
 A resolver can request a fresh tracking ID for each piece when Mazak confirms a load's route and
 quantity and the source identities are unknown. This applies to completed loads. The repository
