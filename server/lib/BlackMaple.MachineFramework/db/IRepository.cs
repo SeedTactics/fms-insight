@@ -72,6 +72,8 @@ namespace BlackMaple.MachineFramework
     );
     IEnumerable<LogEntry> GetLogForSerial(string serial);
     IEnumerable<LogEntry> GetLogForWorkorder(string workorder);
+    ImmutableList<LogEntry> GetPalletLogEntries(int pallet, LogType type, string result);
+    bool PalletFaceLoadedAfter(int pallet, int face, long counter);
     List<LogEntry> CurrentPalletLog(int pallet, bool includeLastPalletCycleEvt = false);
     List<LogEntry> CurrentBasketLog(int basketId, bool includeLastCycleEvt = false);
 
@@ -93,6 +95,7 @@ namespace BlackMaple.MachineFramework
 
     // Most recent refers to event Counter, not time
     LogEntry MostRecentLogEntryForForeignID(string foreignID);
+    ImmutableList<LogEntry> GetLogEntriesForForeignID(string foreignID);
     LogEntry MostRecentLogEntryLessOrEqualToForeignID(string foreignID); // WARNING: uses sqlite default string collate (binary), not lexicographic
 
     // --------------------------------------------------------------------------------
@@ -802,6 +805,8 @@ namespace BlackMaple.MachineFramework
 
   public record MaterialToLoadOntoFace
   {
+    public const string UnidentifiedMaterialKey = "UnidentifiedMaterial";
+
     public required ImmutableList<long> MaterialIDs { get; init; }
     public required int FaceNum { get; init; }
     public required int Process { get; init; }
@@ -817,6 +822,21 @@ namespace BlackMaple.MachineFramework
       ImmutableDictionary<string, string>.Empty;
     public string ForeignID { get; init; } = null;
     public string OriginalMessage { get; init; } = null;
+
+    // Create tracking IDs and signal quarantine in the confirmed pallet load transaction.
+    // Only RecordLoadUnloadComplete accepts this. MaterialIDs must be empty.
+    public UnidentifiedPalletLoad UnidentifiedMaterial { get; init; }
+  }
+
+  public sealed record UnidentifiedPalletLoad
+  {
+    public required string JobUnique { get; init; }
+    public required string PartName { get; init; }
+    public required int NumProcesses { get; init; }
+    public required int Quantity { get; init; }
+
+    // These tracking IDs have no serial, so quarantine must be local.
+    public required string QuarantineQueue { get; init; }
   }
 
   public record UnloadDestination
@@ -899,6 +919,9 @@ namespace BlackMaple.MachineFramework
 
   public record MaterialToUnloadFromFace
   {
+    public const string UnaccountedQuantityKey = "UnaccountedQuantity";
+    public const string UnaccountedFaceKey = "UnaccountedFace";
+
     public required ImmutableDictionary<
       long,
       UnloadDestination
@@ -908,6 +931,9 @@ namespace BlackMaple.MachineFramework
     public required int FaceNum { get; init; }
     public required int Process { get; init; }
     public required TimeSpan ActiveOperationTime { get; init; }
+
+    // For a completed physical unload with unknown identities. The destination map must be empty.
+    public int? UnaccountedQuantity { get; init; }
     public string ForeignID { get; init; } = null;
     public string OriginalMessage { get; init; } = null;
   }

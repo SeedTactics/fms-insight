@@ -62,12 +62,17 @@ namespace MazakMachineInterface
     public required ImmutableList<MazakLoadUnloadFace> Loads { get; init; }
     public required ImmutableList<MazakLoadUnloadFace> Unloads { get; init; }
     public required ImmutableList<BlackMaple.MachineFramework.LogEntry> CurrentPalletLog { get; init; }
+    public ImmutableHashSet<int> UnaccountedPalletFaces { get; init; } = [];
   }
 
   // Exact material and optional details belong to one source LOAD event.
   public sealed record MazakResolvedLoad
   {
     public required ImmutableList<long> MaterialIds { get; init; }
+
+    // Use the controller's confirmed quantity and route to track the pieces through quarantine.
+    // The resolver leaves MaterialIds empty for an unidentified load.
+    public bool TrackUnidentifiedMaterial { get; init; }
 
     // LOAD ProgramDetails: callers own key namespacing and must avoid framework-reserved keys.
     public ImmutableDictionary<string, string> AdditionalData { get; init; } =
@@ -80,6 +85,10 @@ namespace MazakMachineInterface
       long,
       UnloadDestination?
     > MaterialIDToDestination { get; init; }
+
+    // The controller emptied a previously unaccounted face. Leave the destination map empty.
+    // The same completed visit must establish the verified replacement load for that face.
+    public bool MaterialUnaccounted { get; init; }
 
     // UNLOAD ProgramDetails: callers own key namespacing and must avoid framework-reserved keys.
     public ImmutableDictionary<string, string> AdditionalData { get; init; } =
@@ -105,7 +114,8 @@ namespace MazakMachineInterface
       public PalletBasketLoadUnloadCompletion? BasketCompletion { get; init; }
     }
 
-    // Exact details were expected but unavailable. Log the reason and translate ordinarily.
+    // Exact details were expected but unavailable. The station policy determines whether ordinary
+    // material selection is allowed.
     public sealed record UnableToResolve(string Reason) : MazakLoadUnloadResolution;
   }
 
@@ -193,14 +203,25 @@ namespace MazakMachineInterface
     // Invoked once for a complete L/U chunk, before ordinary material selection can write anything.
     // The callback must only read the repository and supply a resolution; it must not write FMS or
     // close external occurrences. The translator commits; external reconciliation can observe it.
-    // NotApplicable preserves ordinary translation. UnableToResolve, exceptions and invalid
-    // resolutions log an error and fall back to ordinary translation so ingestion keeps moving.
-    // Basket transaction failures also fall back, unless the transaction already committed.
+    // In the default policy, missing, invalid, or unsuccessful resolutions retain ordinary
+    // translation. Failed exact-only or explicitly unidentified visits are recorded as
+    // discrepancies and the translator continues with later events.
     public Func<
       IRepository,
       MazakLoadUnloadContext,
       MazakLoadUnloadResolution
     >? ResolveLoadUnloadTransaction { get; init; }
+
+    // Ordinary material selection is disabled for transfers at these Insight stations.
+    // A failed resolution does not prevent later controller events from being processed.
+    public ImmutableHashSet<int> ExactLoadUnloadStations { get; init; } = [];
+
+    // Optional quiet periods keyed by Insight load station number. Mazak publishes the face CSVs
+    // together at visit completion. A padded interval and a fresh scan of the same trailing group
+    // let that batch settle. An empty scan cannot start the interval. Other stations wait for a
+    // later event.
+    public ImmutableDictionary<int, TimeSpan> TrailingLoadUnloadQuietPeriods { get; init; } =
+      ImmutableDictionary<int, TimeSpan>.Empty;
 
     // Optional integration guard while material handling still owns this pallet's outcome.
     // Receives the mapped Insight pallet number; null preserves normal reconciliation.

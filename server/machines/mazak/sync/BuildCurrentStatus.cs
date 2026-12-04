@@ -84,6 +84,32 @@ namespace MazakMachineInterface
       string machineGroupName,
       int? palletWithUnprocessedUnloads,
       DateTime utcNow
+    ) =>
+      Build(
+        jobDB,
+        fmsSettings,
+        mazakCfg,
+        mazakData,
+        machineGroupName,
+        palletWithUnprocessedUnloads,
+        palletWithUnprocessedUnloads is int pallet
+        && mazakData is MazakAllDataAndLogs { Logs: { } logs }
+          ? LogTranslation.TrailingExactFaces(mazakCfg, logs, mazakCfg.InversePalletNumber(pallet))
+          : [],
+        utcNow,
+        []
+      );
+
+    internal static CurrentStatus Build(
+      IRepository jobDB,
+      FMSSettings fmsSettings,
+      MazakConfig mazakCfg,
+      MazakAllData mazakData,
+      string machineGroupName,
+      int? palletWithUnprocessedUnloads,
+      ImmutableHashSet<int> pendingFaces,
+      DateTime utcNow,
+      ImmutableList<PendingMazakVisit> pendingVisits
     )
     {
       //Load process and path numbers
@@ -226,6 +252,7 @@ namespace MazakMachineInterface
       //Now add pallets
       var palletsByName = ImmutableDictionary.CreateBuilder<int, PalletStatus>();
       var material = ImmutableList.CreateBuilder<InProcessMaterial>();
+      var diagnostics = ImmutableHashSet.CreateBuilder<CurrentStatusAlarm>();
       var palOnHold = mazakData
         .PalletStatuses?.GroupBy(p => p.PalletNumber)
         .ToDictionary(g => mazakCfg.TranslatePalletNumber(g.Key), g => g.Any(p => p.IsOnHold > 0));
@@ -257,17 +284,39 @@ namespace MazakMachineInterface
             }
           );
 
-          var oldCycles = jobDB.CurrentPalletLog(palName);
+          var palletHistory = jobDB.CurrentPalletLog(palName);
+          var assignments = mazakData
+            .PalletSubStatuses.Where(p => p.PalletNumber == palRow.PalletNumber)
+            .ToImmutableList();
+          var observedFaces = assignments.Select(p => p.PartProcessNumber);
+          if (palLoc.Location == PalletLocationEnum.LoadUnload)
+            observedFaces = observedFaces.Concat(
+              currentLoads
+                .Where(action => action.LoadStation == palLoc.Num)
+                .Select(action => action.Process)
+            );
+          var pending = pendingVisits.FindAll(visit => visit.Visit.Pallet == palName);
+          var unaccounted = MazakMaterialHistory.UnaccountedFaces(
+            jobDB,
+            palName,
+            observedFaces,
+            pending
+          );
+          diagnostics.UnionWith(unaccounted.Values.Select(visit => visit.Alarm()));
+          var pendingOnPallet = palletWithUnprocessedUnloads == palName;
+          var palletUnresolvedFaces = (
+            pendingOnPallet ? pendingFaces : ImmutableHashSet<int>.Empty
+          ).Union(unaccounted.Keys);
+          var oldCycles = MazakMaterialHistory.WithoutStalePalletMaterial(palletHistory, pending);
           var removals = MazakMaterialHistory.LoadRemovalCounters(
             jobDB,
             oldCycles.SelectMany(e => e.Material).Select(m => m.MaterialID)
           );
+          var inferPendingLoad = pendingOnPallet && pendingFaces.IsEmpty;
 
           //Add the material currently on the pallet
-          foreach (var palSub in mazakData.PalletSubStatuses)
+          foreach (var palSub in assignments)
           {
-            if (palSub.PalletNumber != palRow.PalletNumber)
-              continue;
             if (palSub.FixQuantity <= 0)
               continue;
             if (!jobUniqBySchID.ContainsKey(palSub.ScheduleID))
@@ -287,14 +336,16 @@ namespace MazakMachineInterface
               : palSub.PartProcessNumber;
 
             var matIDs = new Queue<long>(
-              FindMatIDsFromOldCycles(
-                oldCycles,
-                palletWithUnprocessedUnloads == palName,
-                job,
-                palFmsProc,
-                jobDB,
-                removals
-              )
+              MazakMaterialHistory.IncludesFace(palletUnresolvedFaces, palSub.PartProcessNumber)
+                ? []
+                : FindMatIDsFromOldCycles(
+                  oldCycles,
+                  inferPendingLoad,
+                  job,
+                  palFmsProc,
+                  jobDB,
+                  removals
+                )
             );
 
             for (int i = 1; i <= palSub.FixQuantity; i++)
@@ -435,7 +486,8 @@ namespace MazakMachineInterface
               oldCycles,
               removals,
               partNameToNumProc,
-              fmsSettings
+              fmsSettings,
+              palletUnresolvedFaces
             );
           }
         }
@@ -618,7 +670,7 @@ namespace MazakMachineInterface
         }
       }
 
-      return new CurrentStatus()
+      var status = new CurrentStatus()
       {
         Revision = 0,
         TimeOfCurrentStatusUTC = utcNow,
@@ -637,6 +689,11 @@ namespace MazakMachineInterface
             .ToHashSet()
         ),
       };
+      foreach (
+        var diagnostic in diagnostics.OrderBy(alarm => alarm.Message, StringComparer.Ordinal)
+      )
+        status = status.AddAlarm(diagnostic);
+      return status;
     }
 
     private static void CalculateMaxProcAndPath(
@@ -899,10 +956,11 @@ namespace MazakMachineInterface
       TimeSpan? elapsedLoadTime,
       IList<InProcessMaterial> material,
       IReadOnlyDictionary<string, CurrentJob> jobsByUniq,
-      List<BlackMaple.MachineFramework.LogEntry> oldCycles,
+      IReadOnlyList<BlackMaple.MachineFramework.LogEntry> oldCycles,
       IReadOnlyDictionary<long, long> removals,
       IReadOnlyDictionary<string, int> partNameToNumProc,
-      FMSSettings fmsSettings
+      FMSSettings fmsSettings,
+      ImmutableHashSet<int> unresolvedFaces
     )
     {
       var queuedMats = new Dictionary<(string uniq, int proc), List<QueuedMaterial>>();
@@ -932,7 +990,9 @@ namespace MazakMachineInterface
         var fmsUnloadProc = unloadComment.JobProcessForMazakProcess(unload.Process);
 
         var matIDs = new Queue<long>(
-          FindMatIDsFromOldCycles(oldCycles, false, job, fmsUnloadProc, log, removals)
+          MazakMaterialHistory.IncludesFace(unresolvedFaces, unload.Process)
+            ? []
+            : FindMatIDsFromOldCycles(oldCycles, false, job, fmsUnloadProc, log, removals)
         );
 
         InProcessMaterialAction loadAction = null;
@@ -1080,7 +1140,10 @@ namespace MazakMachineInterface
             }
 
             var queue = job.Processes[fmsOperationProc - 1][0].InputQueue;
-            if (!string.IsNullOrEmpty(queue))
+            if (
+              !string.IsNullOrEmpty(queue)
+              && !MazakMaterialHistory.IncludesFace(unresolvedFaces, operation.Process)
+            )
             {
               var key = (uniq: uniq, proc: fmsOperationProc);
               if (queuedMats.ContainsKey(key))
