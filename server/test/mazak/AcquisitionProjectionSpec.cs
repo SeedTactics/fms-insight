@@ -25,19 +25,7 @@ public sealed partial class MazakAcquisitionSpec
   )
   {
     using var cell = new Cell();
-    var json = new JsonSerializerOptions();
-    FMSInsightWebHost.JsonSettings(json);
-    var jobs = JsonSerializer.Deserialize<NewJobs>(
-      File.ReadAllText(Path.Combine("..", "..", "..", "sample-newjobs", "fixtures-queues.json")),
-      json
-    )!;
-    cell.Repository.AddJobs(jobs, null, addAsCopiedToSystem: true);
-    var data = JsonSerializer.Deserialize<MazakAllDataAndLogs>(
-      File.ReadAllText(
-        Path.Combine("..", "..", "..", "mazak", "read-snapshots", "basic-after-load.data.json")
-      ),
-      json
-    )!;
+    var (data, jobs) = QueueProjectionFixture(cell.Repository);
     var assignment = data.PalletSubStatuses.Single();
     var schedule = data.Schedules.Single(s => s.Id == assignment.ScheduleID);
     var unique = MazakPart.ParseCommentInfo(schedule.Comment).Unique;
@@ -339,5 +327,144 @@ public sealed partial class MazakAcquisitionSpec
       var queued = status.Material.Single(m => m.MaterialID == queuedForUntouchedFace);
       await Assert.That(queued.Location.Type).IsEqualTo(InProcessMaterialLocation.LocType.InQueue);
     }
+  }
+
+  [Test]
+  [Arguments("trailing-face", Categories = ["trailing-face"])]
+  [Arguments("trailing-whole-pallet", Categories = ["trailing-whole-pallet"])]
+  [Arguments("recorded-whole-pallet", Categories = ["recorded-whole-pallet"])]
+  public async Task ProjectionKeepsVerifiedFacesAndSuppressesUnknownRequests(string scenario)
+  {
+    using var cell = new Cell();
+    var (data, jobs) = QueueProjectionFixture(cell.Repository);
+    var assignment = data.PalletSubStatuses.Single();
+    var pallet = assignment.PalletNumber;
+    var schedule = data.Schedules.Single(row => row.Id == assignment.ScheduleID);
+    var job = jobs.Jobs.Single(j => j.UniqueStr == MazakPart.UniqueFromComment(schedule.Comment));
+    var inputQueue = job.Processes[0].Paths[0].InputQueue
+      ?? throw new InvalidOperationException("The projection fixture requires an input queue.");
+    var verified = cell.Repository.AllocateMaterialID(
+      job.UniqueStr,
+      job.PartName,
+      job.Processes.Count
+    );
+    var queued = cell.Repository.AllocateMaterialID(
+      job.UniqueStr,
+      job.PartName,
+      job.Processes.Count
+    );
+    cell.Repository.RecordAddMaterialToQueue(queued, 0, inputQueue, -1, null, "SetByOperator");
+
+    var load = cell.Start with
+    {
+      Code = LogCode.LoadEnd,
+      Pallet = pallet,
+      FullPartName = schedule.PartName,
+      JobPartName = job.PartName,
+      FixedQuantity = 1,
+    };
+    var depart = cell.End with
+    {
+      Code = LogCode.PalletMoveComplete,
+      Pallet = pallet,
+      FromPosition = "LS011",
+      TargetPosition = "S011",
+    };
+    var unknown = load with
+    {
+      Code = LogCode.UnloadEnd,
+      ForeignID = "LG20261105-115950-001.csv",
+      TimeUTC = depart.TimeUTC.AddSeconds(15),
+      Process = scenario == "trailing-face" ? 2 : 0,
+    };
+    var boundary = depart with
+    {
+      ForeignID = "LG20261105-115955-001.csv",
+      TimeUTC = unknown.TimeUTC.AddSeconds(5),
+    };
+    var config = cell.Config with
+    {
+      ExactLoadUnloadStations = [1],
+      ResolveLoadUnloadTransaction = (_, visit) =>
+        visit.Loads.Any(e => e.ForeignId == load.ForeignID)
+          ? new MazakLoadUnloadResolution.Resolved
+          {
+            MaterialForLoads = ImmutableDictionary<string, MazakResolvedLoad>.Empty.Add(
+              load.ForeignID,
+              new() { MaterialIds = [verified] }
+            ),
+            MaterialForUnloads = [],
+          }
+          : new MazakLoadUnloadResolution.UnableToResolve("Unknown fixture"),
+    };
+    var request = new LoadAction
+    {
+      LoadStation = 1,
+      Process = 1,
+      Part = job.PartName,
+      Comment = schedule.Comment,
+      Qty = 1,
+    };
+    var specificFace = scenario == "trailing-face";
+    var persisted = scenario == "recorded-whole-pallet";
+    cell.Data = data with
+    {
+      PalletSubStatuses = specificFace
+        ? [assignment, assignment with { PartProcessNumber = 2 }]
+        : [],
+      PalletPositions = [new() { PalletNumber = pallet, PalletPosition = "LS011" }],
+      LoadActions = specificFace ? [] : [request, request with { LoadEvent = true }],
+      Logs = persisted ? [load, depart, unknown, boundary] : [load, depart, unknown],
+    };
+    var settings = new FMSSettings();
+    settings.Queues[inputQueue] = new QueueInfo();
+    using var sync = new MazakSync(cell.Native, settings, config, cell.Clock);
+    var state = sync.ReconcileCellState(cell.Repository, sync.AcquireCellState("")).State;
+    await Assert.That(state.StoppedBecauseRecentLogEvent).IsEqualTo(!persisted);
+    await Assert.That(cell.Repository.IsMaterialInQueue(queued)).IsTrue();
+    await Check(state.CurrentStatus);
+    await Check(sync.RebuildCurrentStatus(cell.Repository, state));
+
+    async Task Check(CurrentStatus status)
+    {
+      var onPallet = status.Material.Where(m => m.Location.PalletNum == pallet).ToImmutableList();
+      if (specificFace)
+      {
+        await Assert
+          .That(onPallet.Single(m => m.Location.Face == 1).MaterialID)
+          .IsEqualTo(verified);
+        await Assert.That(onPallet.Single(m => m.Location.Face == 2).MaterialID).IsEqualTo(-1L);
+      }
+      else
+      {
+        await Assert.That(onPallet.Single().MaterialID).IsEqualTo(-1L);
+        await Assert
+          .That(status.Material.Single(m => m.Action.LoadOntoPalletNum == pallet).MaterialID)
+          .IsEqualTo(-1L);
+      }
+      await Assert
+        .That(status.Material.Single(m => m.MaterialID == queued).Action.Type)
+        .IsEqualTo(InProcessMaterialAction.ActionType.Waiting);
+    }
+  }
+
+  private static (MazakAllDataAndLogs Data, NewJobs Jobs) QueueProjectionFixture(
+    IRepository repository
+  )
+  {
+    var json = new JsonSerializerOptions();
+    FMSInsightWebHost.JsonSettings(json);
+    var jobs = JsonSerializer.Deserialize<NewJobs>(
+      File.ReadAllText(Path.Combine("..", "..", "..", "sample-newjobs", "fixtures-queues.json")),
+      json
+    )!;
+    repository.AddJobs(jobs, null, addAsCopiedToSystem: true);
+    var data = JsonSerializer.Deserialize<MazakAllDataAndLogs>(
+      File.ReadAllText(
+        Path.Combine("..", "..", "..", "mazak", "read-snapshots", "basic-after-load.data.json")
+      ),
+      json
+    )!;
+    return (data, jobs);
   }
 }

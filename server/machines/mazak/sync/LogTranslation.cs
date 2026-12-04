@@ -149,6 +149,7 @@ namespace MazakMachineInterface
     {
       public required bool StoppedBecauseRecentMachineEvent { get; init; }
       public required int? PalletWithMostRecentEventAsLoadUnloadEnd { get; init; }
+      internal ImmutableHashSet<int> PendingExactFaces { get; init; } = [];
       public ImmutableList<MazakUnaccountedVisit> UnaccountedVisits { get; init; } = [];
       internal ImmutableList<MazakUnaccountedVisit> UnrecordedVisits { get; init; } = [];
       public required bool PalletStatusChanged { get; init; }
@@ -179,7 +180,10 @@ namespace MazakMachineInterface
       public int? PalletForFinalLULEvents { get; init; }
     }
 
-    private IEnumerable<LogChunk> ChunkLulEvents(IEnumerable<LogEntry> entries)
+    private static IEnumerable<LogChunk> ChunkLulEvents(
+      IEnumerable<LogEntry> entries,
+      Func<IReadOnlyList<LogEntry>, bool> closeTrailingLoadUnload = null
+    )
     {
       // We want to group the LoadEnd and UnloadEnd events together since Mazak creates
       // one event per process/face. Mazak generates the logs serially and always seems to
@@ -233,20 +237,48 @@ namespace MazakMachineInterface
         // A backend can opt into another boundary when a fresh scan confirms a quiet group.
         yield return closeTrailingLoadUnload?.Invoke(curChunk) == true
           ? new LogChunk() { LulEndChunk = curChunk }
-          : new LogChunk() { PalletForFinalLULEvents = curChunk[0].Pallet };
+          : new LogChunk() { LulEndChunk = curChunk, PalletForFinalLULEvents = curChunk[0].Pallet };
       }
     }
+
+    private static ImmutableHashSet<int> ExactFaces(
+      MazakConfig config,
+      IEnumerable<LogEntry> transfers
+    ) =>
+      transfers
+        .Where(e => e.Pallet > 0 && RequiresExactResolution(config, e))
+        .Select(e => Math.Max(0, e.Process))
+        .ToImmutableHashSet();
+
+    internal static ImmutableHashSet<int> TrailingExactFaces(
+      MazakConfig config,
+      IEnumerable<LogEntry> entries,
+      int rawPallet
+    ) =>
+      !config.ExactLoadUnloadStations.IsEmpty
+      && ChunkLulEvents(entries).LastOrDefault()
+        is { PalletForFinalLULEvents: { } pending, LulEndChunk: { } transfers }
+      && pending == rawPallet
+        ? ExactFaces(config, transfers)
+        : [];
 
     private HandleEventResult Process()
     {
       var stoppedFromMcEvt = false;
       int? palForFinalEvts = null;
+      ImmutableHashSet<int> pendingExactFaces = [];
       var unaccounted = ImmutableList.CreateBuilder<MazakUnaccountedVisit>();
       var unrecorded = ImmutableList.CreateBuilder<MazakUnaccountedVisit>();
 
-      foreach (var e in ChunkLulEvents(mazakData.Logs))
+      foreach (var e in ChunkLulEvents(mazakData.Logs, closeTrailingLoadUnload))
       {
-        if (e.LulEndChunk != null)
+        if (e.PalletForFinalLULEvents is { } pendingPallet)
+        {
+          palForFinalEvts = pendingPallet;
+          pendingExactFaces = ExactFaces(mazakConfig, e.LulEndChunk);
+          break;
+        }
+        else if (e.LulEndChunk != null)
         {
           var records = e.LulEndChunk;
           var requiresResolution = records.Any(entry =>
@@ -330,11 +362,6 @@ namespace MazakMachineInterface
             Log.Error(ex, "Error translating log event at time {t}", e.NonLulEndEvt.TimeUTC);
           }
         }
-        else if (e.PalletForFinalLULEvents.HasValue)
-        {
-          palForFinalEvts = e.PalletForFinalLULEvents.Value;
-          break;
-        }
       }
 
       bool palStChanged = false;
@@ -347,6 +374,7 @@ namespace MazakMachineInterface
       {
         StoppedBecauseRecentMachineEvent = stoppedFromMcEvt,
         PalletWithMostRecentEventAsLoadUnloadEnd = palForFinalEvts,
+        PendingExactFaces = pendingExactFaces,
         UnaccountedVisits = unaccounted.ToImmutable(),
         UnrecordedVisits = unrecorded.ToImmutable(),
         PalletStatusChanged = palStChanged,
@@ -1058,7 +1086,7 @@ namespace MazakMachineInterface
     #region Material
     private bool UnrecordedFace(int pallet, int face) =>
       unrecordedFaces.TryGetValue(pallet, out var faces)
-      && (faces.Contains(0) || faces.Contains(face));
+      && MazakMaterialHistory.IncludesFace(faces, face);
 
     private List<MWI.LogEntry> ReadPalletHistory(int pallet)
     {
@@ -1071,7 +1099,7 @@ namespace MazakMachineInterface
             entry with
             {
               Material = entry
-                .Material.Where(m => !faces.Contains(0) && !faces.Contains(m.Face))
+                .Material.Where(m => !MazakMaterialHistory.IncludesFace(faces, m.Face))
                 .ToImmutableList(),
             }
           )

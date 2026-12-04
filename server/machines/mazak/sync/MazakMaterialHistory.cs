@@ -12,6 +12,9 @@ public static class MazakMaterialHistory
   // Persisted event marker: keep its value compatible with existing removal history.
   public const string MissingMaterialReason = "MaterialMissingOnPallet";
 
+  internal static bool IncludesFace(ImmutableHashSet<int> faces, int face) =>
+    faces.Contains(0) || faces.Contains(face);
+
   private static IEnumerable<(long Counter, MazakUnaccountedVisit Visit)> UnaccountedVisits(
     IEnumerable<RepositoryLogEntry> history
   ) =>
@@ -67,10 +70,13 @@ public static class MazakMaterialHistory
     IEnumerable<int> faces
   )
   {
+    var discrepancies = MazakUnaccountedVisit.RecordedEntries(repository, pallet);
+    if (discrepancies.IsEmpty)
+      return ImmutableDictionary<int, MazakUnaccountedVisit>.Empty;
     var observedFaces = faces.ToImmutableHashSet();
     // Transfers on another face can start a new pallet cycle. This lookup spans those
     // boundaries and clears each face only after a later load was recorded there.
-    return UnaccountedVisits(MazakUnaccountedVisit.RecordedEntries(repository, pallet))
+    return UnaccountedVisits(discrepancies)
       .SelectMany(pair =>
         pair.Visit.Transfers.SelectMany(e =>
           (e.Process > 0 ? Enumerable.Repeat(e.Process, 1) : observedFaces).Select(face =>

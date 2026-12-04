@@ -52,6 +52,7 @@ public record MazakState : ICellState
   // Insight pallet number of the trailing load/unload group. Retain this context
   // alongside AllData when rebuilding status against newer repository facts without replaying logs.
   public int? PalletWithUnprocessedUnloads { get; init; }
+  internal ImmutableHashSet<int> PendingExactFaces { get; init; } = [];
   public ImmutableList<MazakUnaccountedVisit> UnaccountedVisits { get; init; } = [];
   internal ImmutableList<MazakUnaccountedVisit> UnrecordedVisits { get; init; } = [];
   internal string? MachineGroupName { get; init; }
@@ -437,6 +438,7 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       mazakData,
       machineGroupName,
       palletWithUnprocessedUnloads,
+      evtResults.PendingExactFaces,
       acquisition.StartedAtUtc,
       diagnostics,
       evtResults.UnrecordedVisits
@@ -461,6 +463,7 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
         CurrentStatus = status,
         AllData = mazakData,
         PalletWithUnprocessedUnloads = palletWithUnprocessedUnloads,
+        PendingExactFaces = evtResults.PendingExactFaces,
         UnaccountedVisits = evtResults.UnaccountedVisits,
         UnrecordedVisits = evtResults.UnrecordedVisits,
         MachineGroupName = machineGroupName,
@@ -483,6 +486,7 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       state.AllData,
       machineGroupName ?? state.MachineGroupName ?? BuildCurrentStatus.FindMachineGroupName(db),
       state.PalletWithUnprocessedUnloads,
+      state.PendingExactFaces,
       state.CurrentStatus.TimeOfCurrentStatusUTC,
       state.IngestionDiagnostics,
       state.UnrecordedVisits
@@ -493,6 +497,7 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
     MazakAllData data,
     string machineGroupName,
     int? pendingPallet,
+    ImmutableHashSet<int> pendingExactFaces,
     DateTime observedAtUtc,
     ImmutableList<CurrentStatusAlarm> diagnostics,
     ImmutableList<MazakUnaccountedVisit> unrecordedVisits
@@ -505,6 +510,7 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       data,
       machineGroupName,
       pendingPallet,
+      pendingExactFaces,
       observedAtUtc,
       unrecordedVisits
     );

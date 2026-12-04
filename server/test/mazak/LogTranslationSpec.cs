@@ -2143,6 +2143,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
         .IsEqualTo("1");
       await Assert.That(arrival.Material.Single().MaterialID).IsEqualTo(incoming);
       await Assert.That(jobLog.IsMaterialInQueue(incoming)).IsFalse();
+      await Assert.That(jobLog.GetJobProductionSummary("owned-job").LastUnloadTime).IsNull();
 
       // A fresh ordinary translator can use the replacement load to attribute later work.
       mazakCfg = mazakCfg with

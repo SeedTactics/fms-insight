@@ -92,6 +92,10 @@ namespace MazakMachineInterface
         mazakData,
         machineGroupName,
         palletWithUnprocessedUnloads,
+        palletWithUnprocessedUnloads is int pallet
+        && mazakData is MazakAllDataAndLogs { Logs: { } logs }
+          ? LogTranslation.TrailingExactFaces(mazakCfg, logs, mazakCfg.InversePalletNumber(pallet))
+          : [],
         utcNow,
         []
       );
@@ -103,6 +107,7 @@ namespace MazakMachineInterface
       MazakAllData mazakData,
       string machineGroupName,
       int? palletWithUnprocessedUnloads,
+      ImmutableHashSet<int> pendingFaces,
       DateTime utcNow,
       ImmutableList<MazakUnaccountedVisit> unrecordedVisits
     )
@@ -248,16 +253,6 @@ namespace MazakMachineInterface
       var palletsByName = ImmutableDictionary.CreateBuilder<int, PalletStatus>();
       var material = ImmutableList.CreateBuilder<InProcessMaterial>();
       var diagnostics = ImmutableHashSet.CreateBuilder<CurrentStatusAlarm>();
-      var pendingFaces = mazakData is MazakAllDataAndLogs { Logs: { } pendingLogs }
-        ? pendingLogs
-          .Where(e =>
-            e.Pallet > 0
-            && palletWithUnprocessedUnloads == mazakCfg.TranslatePalletNumber(e.Pallet)
-            && LogTranslation.RequiresExactResolution(mazakCfg, e)
-          )
-          .Select(e => Math.Max(0, e.Process))
-          .ToImmutableHashSet()
-        : ImmutableHashSet<int>.Empty;
       var palOnHold = mazakData
         .PalletStatuses?.GroupBy(p => p.PalletNumber)
         .ToDictionary(g => mazakCfg.TranslatePalletNumber(g.Key), g => g.Any(p => p.IsOnHold > 0));
@@ -293,11 +288,14 @@ namespace MazakMachineInterface
           var assignments = mazakData
             .PalletSubStatuses.Where(p => p.PalletNumber == palRow.PalletNumber)
             .ToImmutableList();
-          var unaccounted = MazakMaterialHistory.UnaccountedFaces(
-            jobDB,
-            palName,
-            assignments.Select(p => p.PartProcessNumber)
-          );
+          var observedFaces = assignments.Select(p => p.PartProcessNumber);
+          if (palLoc.Location == PalletLocationEnum.LoadUnload)
+            observedFaces = observedFaces.Concat(
+              currentLoads
+                .Where(action => action.LoadStation == palLoc.Num)
+                .Select(action => action.Process)
+            );
+          var unaccounted = MazakMaterialHistory.UnaccountedFaces(jobDB, palName, observedFaces);
           diagnostics.UnionWith(unaccounted.Values.Select(visit => visit.Alarm()));
           var pendingOnPallet = palletWithUnprocessedUnloads == palName;
           var palletUnresolvedFaces = (pendingOnPallet ? pendingFaces : ImmutableHashSet<int>.Empty)
@@ -338,8 +336,7 @@ namespace MazakMachineInterface
               : palSub.PartProcessNumber;
 
             var matIDs = new Queue<long>(
-              palletUnresolvedFaces.Contains(0)
-              || palletUnresolvedFaces.Contains(palSub.PartProcessNumber)
+              MazakMaterialHistory.IncludesFace(palletUnresolvedFaces, palSub.PartProcessNumber)
                 ? []
                 : FindMatIDsFromOldCycles(
                   oldCycles,
@@ -993,7 +990,7 @@ namespace MazakMachineInterface
         var fmsUnloadProc = unloadComment.JobProcessForMazakProcess(unload.Process);
 
         var matIDs = new Queue<long>(
-          unresolvedFaces.Contains(unload.Process)
+          MazakMaterialHistory.IncludesFace(unresolvedFaces, unload.Process)
             ? []
             : FindMatIDsFromOldCycles(oldCycles, false, job, fmsUnloadProc, log, removals)
         );
@@ -1143,7 +1140,10 @@ namespace MazakMachineInterface
             }
 
             var queue = job.Processes[fmsOperationProc - 1][0].InputQueue;
-            if (!string.IsNullOrEmpty(queue) && !unresolvedFaces.Contains(operation.Process))
+            if (
+              !string.IsNullOrEmpty(queue)
+              && !MazakMaterialHistory.IncludesFace(unresolvedFaces, operation.Process)
+            )
             {
               var key = (uniq: uniq, proc: fmsOperationProc);
               if (queuedMats.ContainsKey(key))
