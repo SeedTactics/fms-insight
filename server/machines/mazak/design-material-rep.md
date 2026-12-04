@@ -95,8 +95,9 @@ Insight cannot record a transfer safely, it records a discrepancy and leaves the
 unidentified and queued material untouched. A completed turnover can record the departure of
 unaccounted material with zero credit and establish a verified replacement load in one transaction.
 An unload with no material IDs belongs to pallet history and leaves job summary timestamps
-unchanged. If writing the discrepancy also fails, ingestion continues and restart protection depends
-on whether the discrepancy reached the repository.
+unchanged. Insight retries failed discrepancy writes and checks uncertain commits on later polls
+while continuing to ingest CSVs. Restart protection depends on the discrepancy reaching the
+repository. A late write preserves the original visit order, so a verified replacement stays valid.
 
 ## Schedule quantity and rework
 

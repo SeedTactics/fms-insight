@@ -95,6 +95,7 @@ namespace BlackMaple.MachineFramework
 
     // Most recent refers to event Counter, not time
     LogEntry MostRecentLogEntryForForeignID(string foreignID);
+    ImmutableList<LogEntry> GetLogEntriesForForeignID(string foreignID);
     LogEntry MostRecentLogEntryLessOrEqualToForeignID(string foreignID); // WARNING: uses sqlite default string collate (binary), not lexicographic
 
     // --------------------------------------------------------------------------------

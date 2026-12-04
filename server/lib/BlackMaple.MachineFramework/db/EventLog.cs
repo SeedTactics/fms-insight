@@ -362,7 +362,13 @@ namespace BlackMaple.MachineFramework
       }
     }
 
-    public LogEntry MostRecentLogEntryForForeignID(string foreignID)
+    public LogEntry MostRecentLogEntryForForeignID(string foreignID) =>
+      ReadLogEntriesForForeignID(foreignID, mostRecentOnly: true).FirstOrDefault();
+
+    public ImmutableList<LogEntry> GetLogEntriesForForeignID(string foreignID) =>
+      ReadLogEntriesForForeignID(foreignID, mostRecentOnly: false).ToImmutableList();
+
+    private IEnumerable<LogEntry> ReadLogEntriesForForeignID(string foreignID, bool mostRecentOnly)
     {
       using (var trans = _connection.BeginTransaction())
       using (var cmd = _connection.CreateCommand())
@@ -370,13 +376,13 @@ namespace BlackMaple.MachineFramework
         cmd.Transaction = trans;
         cmd.CommandText =
           "SELECT Counter, Pallet, StationLoc, StationNum, Program, Start, TimeUTC, Result, EndOfRoute, Elapsed, ActiveTime, StationName, ForeignID "
-          + " FROM stations WHERE ForeignID = $foreign ORDER BY Counter DESC LIMIT 1";
+          + " FROM stations WHERE ForeignID = $foreign ORDER BY Counter DESC"
+          + (mostRecentOnly ? " LIMIT 1" : "");
         cmd.Parameters.Add("foreign", SqliteType.Text).Value = foreignID;
 
-        using (var reader = cmd.ExecuteReader())
-        {
-          return LoadLog(reader, trans).FirstOrDefault();
-        }
+        using var reader = cmd.ExecuteReader();
+        foreach (var entry in LoadLog(reader, trans))
+          yield return entry;
       }
     }
 

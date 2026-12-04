@@ -21,15 +21,25 @@ public static class MazakMaterialHistory
     history
       .Select(entry => (entry.Counter, Visit: MazakUnaccountedVisit.Read(entry)))
       .Where(pair => pair.Visit is not null)
-      .Select(pair => (pair.Counter, pair.Visit!));
+      .Select(pair => (pair.Visit!.PreviousPalletCounter ?? pair.Counter, pair.Visit!));
+
+  private static IEnumerable<(long Counter, MazakUnaccountedVisit Visit)> PendingVisits(
+    IEnumerable<PendingMazakVisit> pending
+  ) => pending.Select(p => (p.Cutoff, p.Visit));
 
   // Keep the original manufacturing history. A discrepancy ends any previous assignment
   // on its faces for purposes of tracking material still on the pallet.
   public static IReadOnlyList<RepositoryLogEntry> WithoutStalePalletMaterial(
     IReadOnlyList<RepositoryLogEntry> history
+  ) => WithoutStalePalletMaterial(history, []);
+
+  internal static IReadOnlyList<RepositoryLogEntry> WithoutStalePalletMaterial(
+    IReadOnlyList<RepositoryLogEntry> history,
+    ImmutableList<PendingMazakVisit> pending
   )
   {
     var cutoffs = UnaccountedVisits(history)
+      .Concat(PendingVisits(pending))
       .SelectMany(pair =>
         pair.Visit.Transfers.Select(e => (Face: Math.Max(0, e.Process), pair.Counter))
       )
@@ -37,14 +47,14 @@ public static class MazakMaterialHistory
       .ToImmutableDictionary(group => group.Key, group => group.Max(x => x.Counter));
     if (cutoffs.IsEmpty)
       return history;
-    var palletCutoff = cutoffs.GetValueOrDefault(0);
+    var palletCutoff = cutoffs.GetValueOrDefault(0, -1);
     // Split schedules log a native face as the job process in some machining records.
     // Retire the old identity across those records as well as on the reported native face.
     var materialCutoffs = history
       .SelectMany(entry =>
         entry
-          .Material.Select(m => (m.MaterialID, Cutoff: cutoffs.GetValueOrDefault(m.Face)))
-          .Where(m => m.Cutoff > entry.Counter)
+          .Material.Select(m => (m.MaterialID, Cutoff: cutoffs.GetValueOrDefault(m.Face, -1)))
+          .Where(m => m.Cutoff >= entry.Counter)
       )
       .GroupBy(m => m.MaterialID)
       .ToImmutableDictionary(group => group.Key, group => group.Max(m => m.Cutoff));
@@ -54,9 +64,9 @@ public static class MazakMaterialHistory
         {
           Material = entry
             .Material.Where(m =>
-              palletCutoff <= entry.Counter
-              && cutoffs.GetValueOrDefault(m.Face) <= entry.Counter
-              && materialCutoffs.GetValueOrDefault(m.MaterialID) <= entry.Counter
+              palletCutoff < entry.Counter
+              && cutoffs.GetValueOrDefault(m.Face, -1) < entry.Counter
+              && materialCutoffs.GetValueOrDefault(m.MaterialID, -1) < entry.Counter
             )
             .ToImmutableList(),
         }
@@ -67,16 +77,18 @@ public static class MazakMaterialHistory
   internal static ImmutableDictionary<int, MazakUnaccountedVisit> UnaccountedFaces(
     IRepository repository,
     int pallet,
-    IEnumerable<int> faces
+    IEnumerable<int> faces,
+    ImmutableList<PendingMazakVisit> pending
   )
   {
     var discrepancies = MazakUnaccountedVisit.RecordedEntries(repository, pallet);
-    if (discrepancies.IsEmpty)
+    if (discrepancies.IsEmpty && pending.IsEmpty)
       return ImmutableDictionary<int, MazakUnaccountedVisit>.Empty;
     var observedFaces = faces.ToImmutableHashSet();
     // Transfers on another face can start a new pallet cycle. This lookup spans those
     // boundaries and clears each face only after a later load was recorded there.
     return UnaccountedVisits(discrepancies)
+      .Concat(PendingVisits(pending))
       .SelectMany(pair =>
         pair.Visit.Transfers.SelectMany(e =>
           (e.Process > 0 ? Enumerable.Repeat(e.Process, 1) : observedFaces).Select(face =>

@@ -109,7 +109,7 @@ namespace MazakMachineInterface
       int? palletWithUnprocessedUnloads,
       ImmutableHashSet<int> pendingFaces,
       DateTime utcNow,
-      ImmutableList<MazakUnaccountedVisit> unrecordedVisits
+      ImmutableList<PendingMazakVisit> pendingVisits
     )
     {
       //Load process and path numbers
@@ -295,19 +295,19 @@ namespace MazakMachineInterface
                 .Where(action => action.LoadStation == palLoc.Num)
                 .Select(action => action.Process)
             );
-          var unaccounted = MazakMaterialHistory.UnaccountedFaces(jobDB, palName, observedFaces);
+          var pending = pendingVisits.FindAll(visit => visit.Visit.Pallet == palName);
+          var unaccounted = MazakMaterialHistory.UnaccountedFaces(
+            jobDB,
+            palName,
+            observedFaces,
+            pending
+          );
           diagnostics.UnionWith(unaccounted.Values.Select(visit => visit.Alarm()));
           var pendingOnPallet = palletWithUnprocessedUnloads == palName;
-          var palletUnresolvedFaces = (pendingOnPallet ? pendingFaces : ImmutableHashSet<int>.Empty)
-            .Union(unaccounted.Keys)
-            .Union(
-              unrecordedVisits
-                .Where(visit => visit.Pallet == palName)
-                .SelectMany(visit =>
-                  visit.Transfers.Select(transfer => Math.Max(0, transfer.Process))
-                )
-            );
-          var oldCycles = MazakMaterialHistory.WithoutStalePalletMaterial(palletHistory);
+          var palletUnresolvedFaces = (
+            pendingOnPallet ? pendingFaces : ImmutableHashSet<int>.Empty
+          ).Union(unaccounted.Keys);
+          var oldCycles = MazakMaterialHistory.WithoutStalePalletMaterial(palletHistory, pending);
           var removals = MazakMaterialHistory.LoadRemovalCounters(
             jobDB,
             oldCycles.SelectMany(e => e.Material).Select(m => m.MaterialID)
