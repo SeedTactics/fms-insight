@@ -918,6 +918,9 @@ namespace BlackMaple.MachineFramework
 
   public record MaterialToUnloadFromFace
   {
+    public const string UnaccountedQuantityKey = "UnaccountedQuantity";
+    public const string UnaccountedFaceKey = "UnaccountedFace";
+
     public required ImmutableDictionary<
       long,
       UnloadDestination
@@ -927,6 +930,9 @@ namespace BlackMaple.MachineFramework
     public required int FaceNum { get; init; }
     public required int Process { get; init; }
     public required TimeSpan ActiveOperationTime { get; init; }
+
+    // For a completed physical unload with unknown identities. The destination map must be empty.
+    public int? UnaccountedQuantity { get; init; }
     public string ForeignID { get; init; } = null;
     public string OriginalMessage { get; init; } = null;
   }

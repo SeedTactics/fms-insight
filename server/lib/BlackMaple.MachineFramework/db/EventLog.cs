@@ -1785,6 +1785,11 @@ namespace BlackMaple.MachineFramework
           "Unidentified material requires a completed pallet load.",
           nameof(toLoad)
         );
+      if (toUnload?.Any(face => face.UnaccountedQuantity.HasValue) == true)
+        throw new ArgumentException(
+          "Unaccounted material requires a completed pallet unload.",
+          nameof(toUnload)
+        );
       ValidatePalletBasketCompletion(palletBasketCompletion, toLoad, toUnload);
       var contentsOperation = PalletBasketContentsOperation(palletBasketCompletion);
       var basketLoads = BasketTransferMaterialPositions<PalletBasketTransfer.LoadOntoBasket>(
@@ -2302,6 +2307,16 @@ namespace BlackMaple.MachineFramework
       PalletBasketLoadUnloadCompletion palletBasketCompletion = null
     )
     {
+      if (
+        toUnload?.Any(face =>
+          face.UnaccountedQuantity is int quantity
+          && (quantity <= 0 || face.MaterialIDToDestination?.IsEmpty != true)
+        ) == true
+      )
+        throw new ArgumentException(
+          "An unaccounted unload requires a positive quantity and an empty destination map.",
+          nameof(toUnload)
+        );
       ValidatePalletBasketCompletion(palletBasketCompletion, toLoad, toUnload);
       var contentsOperation = PalletBasketContentsOperation(palletBasketCompletion);
       var basketLoads = BasketTransferMaterialPositions<PalletBasketTransfer.LoadOntoBasket>(
@@ -2331,7 +2346,7 @@ namespace BlackMaple.MachineFramework
         // to split the totalElpased up
         var totMatCnt =
           (loadFaces?.Sum(l => l.MaterialIDs.Count) ?? 0)
-          + (toUnload?.Sum(l => l.MaterialIDToDestination.Count) ?? 0);
+          + (toUnload?.Sum(l => l.UnaccountedQuantity ?? l.MaterialIDToDestination.Count) ?? 0);
 
         bool allHaveActive = true;
         TimeSpan totalActive = TimeSpan.Zero;
@@ -2390,7 +2405,7 @@ namespace BlackMaple.MachineFramework
             })
           )
         );
-        if (allUnload.Any())
+        if (allUnload.Any() || toUnload?.Any(u => u.UnaccountedQuantity.HasValue) == true)
         {
           RecordPalletCycleEnd(
             pallet: pallet,
@@ -3181,7 +3196,9 @@ namespace BlackMaple.MachineFramework
         {
           elapsed = TimeSpan.FromSeconds(
             Math.Round(
-              totalElapsed.TotalSeconds * face.MaterialIDToDestination.Count / totMatCnt,
+              totalElapsed.TotalSeconds
+                * (face.UnaccountedQuantity ?? face.MaterialIDToDestination.Count)
+                / totMatCnt,
               1
             )
           );
@@ -3208,6 +3225,13 @@ namespace BlackMaple.MachineFramework
         };
         foreach (var detail in face.AdditionalData ?? ImmutableDictionary<string, string>.Empty)
           unloadLog.ProgramDetails.Add(detail.Key, detail.Value ?? "");
+        if (face.UnaccountedQuantity is int quantity)
+        {
+          unloadLog.ProgramDetails[MaterialToUnloadFromFace.UnaccountedQuantityKey] =
+            quantity.ToString(System.Globalization.CultureInfo.InvariantCulture);
+          unloadLog.ProgramDetails[MaterialToUnloadFromFace.UnaccountedFaceKey] =
+            face.FaceNum.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
         logs.Add(AddLogEntry(trans, unloadLog, face.ForeignID, face.OriginalMessage));
       }
     }

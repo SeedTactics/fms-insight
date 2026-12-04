@@ -62,6 +62,7 @@ namespace MazakMachineInterface
     public required ImmutableList<MazakLoadUnloadFace> Loads { get; init; }
     public required ImmutableList<MazakLoadUnloadFace> Unloads { get; init; }
     public required ImmutableList<BlackMaple.MachineFramework.LogEntry> CurrentPalletLog { get; init; }
+    public ImmutableHashSet<int> UnaccountedPalletFaces { get; init; } = [];
   }
 
   // Exact material and optional details belong to one source LOAD event.
@@ -84,6 +85,10 @@ namespace MazakMachineInterface
       long,
       UnloadDestination?
     > MaterialIDToDestination { get; init; }
+
+    // The controller emptied a previously unaccounted face. Leave the destination map empty.
+    // The same completed visit must establish the verified replacement load for that face.
+    public bool MaterialUnaccounted { get; init; }
 
     // UNLOAD ProgramDetails: callers own key namespacing and must avoid framework-reserved keys.
     public ImmutableDictionary<string, string> AdditionalData { get; init; } =

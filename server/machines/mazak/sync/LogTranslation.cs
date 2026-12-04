@@ -384,13 +384,21 @@ namespace MazakMachineInterface
         // material and write paths, so it must run only after choosing the fallback path.
         try
         {
-          var context = LoadUnloadContext(es, cycle, pallet, loadStation);
+          var context = LoadUnloadContext(
+            es,
+            cycle,
+            pallet,
+            loadStation,
+            unknownFaces.Keys.ToImmutableHashSet()
+          );
           var resolution = resolve(repo, context);
           if (resolution is MazakLoadUnloadResolution.Resolved exact)
           {
             requiresResolution |=
               exact.MaterialForLoads?.Values.Any(load => load?.TrackUnidentifiedMaterial == true)
-              == true;
+                == true
+              || exact.MaterialForUnloads?.Values.Any(unload => unload?.MaterialUnaccounted == true)
+                == true;
             (exactLoads, exactUnloads) = BuildResolvedLoadUnload(context, exact, cycle);
             basketCompletion = exact.BasketCompletion;
           }
@@ -519,7 +527,8 @@ namespace MazakMachineInterface
       IReadOnlyList<LogEntry> events,
       List<MWI.LogEntry> cycle,
       int pallet,
-      int station
+      int station,
+      ImmutableHashSet<int> unaccountedFaces
     )
     {
       if (
@@ -548,6 +557,7 @@ namespace MazakMachineInterface
         Loads = events.Where(e => e.Code == LogCode.LoadEnd).Select(Face).ToImmutableList(),
         Unloads = events.Where(e => e.Code == LogCode.UnloadEnd).Select(Face).ToImmutableList(),
         CurrentPalletLog = cycle.ToImmutableList(),
+        UnaccountedPalletFaces = unaccountedFaces,
       };
     }
 
@@ -586,23 +596,46 @@ namespace MazakMachineInterface
 
       foreach (var face in context.Unloads)
       {
-        var resolved =
-          exact.MaterialForUnloads[face.ForeignId]
+        var resolved = exact.MaterialForUnloads[face.ForeignId]
           ?? throw new InvalidOperationException("Resolved unload must not be null.");
         var destinations = resolved.MaterialIDToDestination;
-        var job = ValidateFaceRoute(face);
-        ValidateOwnedMaterial(face, destinations?.Keys.ToImmutableList(), job);
-        if (
-          destinations.Keys.Any(id =>
-            !onPallet.TryGetValue(id, out var mat)
-            || mat.Face != face.Face
-            || mat.Process != face.Process
-            || repo.IsMaterialInQueue(id)
-          ) || destinations.Keys.Any(unloaded.Contains)
-        )
-          throw new InvalidOperationException(
-            "Resolved unload material must belong to the current pallet face and process."
+        var active = TimeSpan.Zero;
+        if (resolved.MaterialUnaccounted)
+        {
+          var replacement = context.Loads.SingleOrDefault(load => load.Face == face.Face);
+          if (
+            destinations?.IsEmpty != true
+            || !context.UnaccountedPalletFaces.Contains(face.Face)
+            || onPallet.Values.Any(m => m.Face == face.Face)
+            || context.Unloads.Count(unload => unload.Face == face.Face) != 1
+            || replacement is null
+            || exact.MaterialForLoads[replacement.ForeignId]
+              is not { TrackUnidentifiedMaterial: false, MaterialIds.IsEmpty: false }
+          )
+            throw new InvalidOperationException(
+              "An unaccounted unload requires an unresolved pallet face, an empty destination map, and a verified replacement load in the same visit."
+            );
+        }
+        else
+        {
+          var job = ValidateFaceRoute(face);
+          ValidateOwnedMaterial(face, destinations?.Keys.ToImmutableList(), job);
+          if (
+            destinations.Keys.Any(id =>
+              !onPallet.TryGetValue(id, out var mat)
+              || mat.Face != face.Face
+              || mat.Process != face.Process
+              || repo.IsMaterialInQueue(id)
+            ) || destinations.Keys.Any(unloaded.Contains)
+          )
+            throw new InvalidOperationException(
+              "Resolved unload material must belong to the current pallet face and process."
+            );
+          active = TimeSpan.FromTicks(
+            job.Processes[face.Process - 1].Paths[face.Path - 1].ExpectedUnloadTime.Ticks
+              * face.Quantity
           );
+        }
         unloaded = unloaded.Union(destinations.Keys);
         toUnload.Add(
           new MaterialToUnloadFromFace
@@ -612,10 +645,8 @@ namespace MazakMachineInterface
             FaceNum = face.Face,
             Process = face.Process,
             ForeignID = face.ForeignId,
-            ActiveOperationTime = TimeSpan.FromTicks(
-              job.Processes[face.Process - 1].Paths[face.Path - 1].ExpectedUnloadTime.Ticks
-                * face.Quantity
-            ),
+            ActiveOperationTime = active,
+            UnaccountedQuantity = resolved.MaterialUnaccounted ? face.Quantity : null,
           }
         );
       }

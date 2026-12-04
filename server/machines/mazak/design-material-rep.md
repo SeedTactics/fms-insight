@@ -84,12 +84,16 @@ Keep the quarantine disposition through any intermediate basket. `GetJobProducti
 these tracking IDs from entries and completions for their lifetime. The event history and native
 Mazak counts continue to describe the physical work. [Job quantities](design-quantity-ownership.md)
 
-Enable `ExactLoadUnloadStations` where ordinary material selection could attribute transfers to the
-wrong pieces. If an exact-only visit or an explicitly unidentified load cannot be recorded, Insight
-records the discrepancy with the controller, station, pallet, CSVs and reason, and continues
-processing later events. The discrepancy earns no production credit and leaves queued material
-untouched. Affected faces show the controller quantities with unknown identities until a verified
-load establishes a new assignment. Other faces use their recorded history.
+**FMS Insight owns forward progress.** Mazak reports what physically happened. The resolver adds
+evidence about identities and transfers, and Insight decides what to record and continues ingesting
+later CSVs. Production accounting gives credit only to established material identities.
+
+Use `ExactLoadUnloadStations` where ordinary material selection could pick the wrong pieces. When
+Insight cannot record a transfer safely, it records a discrepancy and leaves the affected faces
+unidentified and queued material untouched. A completed turnover can record the departure of
+unaccounted material with zero credit and establish a verified replacement load in one transaction.
+If writing the discrepancy also fails, ingestion continues and restart protection depends on whether
+the discrepancy reached the repository.
 
 ## Schedule quantity and rework
 
