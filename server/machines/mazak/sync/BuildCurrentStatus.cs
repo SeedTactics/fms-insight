@@ -93,7 +93,7 @@ namespace MazakMachineInterface
         machineGroupName,
         palletWithUnprocessedUnloads,
         utcNow,
-        blockedLoadResolution: null
+        []
       );
 
     internal static CurrentStatus Build(
@@ -104,7 +104,7 @@ namespace MazakMachineInterface
       string machineGroupName,
       int? palletWithUnprocessedUnloads,
       DateTime utcNow,
-      MazakLoadResolutionBlock blockedLoadResolution
+      ImmutableList<MazakUnaccountedVisit> unrecordedVisits
     )
     {
       //Load process and path numbers
@@ -247,24 +247,17 @@ namespace MazakMachineInterface
       //Now add pallets
       var palletsByName = ImmutableDictionary.CreateBuilder<int, PalletStatus>();
       var material = ImmutableList.CreateBuilder<InProcessMaterial>();
-      // A blocked group leaves every later transfer unprocessed, including visits on other
-      // pallets. The same retained acquisition must identify those faces after a status rebuild.
-      var unresolvedFaces = mazakData is MazakAllDataAndLogs { Logs: { } pendingLogs }
+      var diagnostics = ImmutableHashSet.CreateBuilder<CurrentStatusAlarm>();
+      var pendingFaces = mazakData is MazakAllDataAndLogs { Logs: { } pendingLogs }
         ? pendingLogs
           .Where(e =>
             e.Pallet > 0
-            && e.Process > 0
-            && (
-              blockedLoadResolution is { } blocked
-                ? (e.Code is LogCode.LoadEnd or LogCode.UnloadEnd)
-                  && StringComparer.Ordinal.Compare(e.ForeignID, blocked.CsvFiles[0]) >= 0
-                : palletWithUnprocessedUnloads == mazakCfg.TranslatePalletNumber(e.Pallet)
-                  && LogTranslation.RequiresLoadResolution(mazakCfg, e)
-            )
+            && palletWithUnprocessedUnloads == mazakCfg.TranslatePalletNumber(e.Pallet)
+            && LogTranslation.RequiresExactResolution(mazakCfg, e)
           )
-          .GroupBy(e => mazakCfg.TranslatePalletNumber(e.Pallet))
-          .ToImmutableDictionary(g => g.Key, g => g.Select(e => e.Process).ToImmutableHashSet())
-        : ImmutableDictionary<int, ImmutableHashSet<int>>.Empty;
+          .Select(e => Math.Max(0, e.Process))
+          .ToImmutableHashSet()
+        : ImmutableHashSet<int>.Empty;
       var palOnHold = mazakData
         .PalletStatuses?.GroupBy(p => p.PalletNumber)
         .ToDictionary(g => mazakCfg.TranslatePalletNumber(g.Key), g => g.Any(p => p.IsOnHold > 0));
@@ -276,10 +269,6 @@ namespace MazakMachineInterface
         )
         {
           var palName = mazakCfg.TranslatePalletNumber(palRow.PalletNumber);
-          var palletUnresolvedFaces = unresolvedFaces.GetValueOrDefault(
-            palName,
-            ImmutableHashSet<int>.Empty
-          );
           var palLoc = FindPalletLocation(
             machineGroupName,
             mazakData,
@@ -300,21 +289,36 @@ namespace MazakMachineInterface
             }
           );
 
-          var oldCycles = jobDB.CurrentPalletLog(palName);
+          var palletHistory = jobDB.CurrentPalletLog(palName);
+          var assignments = mazakData
+            .PalletSubStatuses.Where(p => p.PalletNumber == palRow.PalletNumber)
+            .ToImmutableList();
+          var unaccounted = MazakMaterialHistory.UnaccountedFaces(
+            jobDB,
+            palName,
+            assignments.Select(p => p.PartProcessNumber)
+          );
+          diagnostics.UnionWith(unaccounted.Values.Select(visit => visit.Alarm()));
+          var pendingOnPallet = palletWithUnprocessedUnloads == palName;
+          var palletUnresolvedFaces = (pendingOnPallet ? pendingFaces : ImmutableHashSet<int>.Empty)
+            .Union(unaccounted.Keys)
+            .Union(
+              unrecordedVisits
+                .Where(visit => visit.Pallet == palName)
+                .SelectMany(visit =>
+                  visit.Transfers.Select(transfer => Math.Max(0, transfer.Process))
+                )
+            );
+          var oldCycles = MazakMaterialHistory.WithoutStalePalletMaterial(palletHistory);
           var removals = MazakMaterialHistory.LoadRemovalCounters(
             jobDB,
             oldCycles.SelectMany(e => e.Material).Select(m => m.MaterialID)
           );
-          // An explicit block identifies the unprocessed faces. Use committed history for
-          // the other faces, and reserve pending-load inference for ordinary trailing groups.
-          var inferPendingLoad =
-            blockedLoadResolution is null && palletWithUnprocessedUnloads == palName;
+          var inferPendingLoad = pendingOnPallet && pendingFaces.IsEmpty;
 
           //Add the material currently on the pallet
-          foreach (var palSub in mazakData.PalletSubStatuses)
+          foreach (var palSub in assignments)
           {
-            if (palSub.PalletNumber != palRow.PalletNumber)
-              continue;
             if (palSub.FixQuantity <= 0)
               continue;
             if (!jobUniqBySchID.ContainsKey(palSub.ScheduleID))
@@ -334,7 +338,8 @@ namespace MazakMachineInterface
               : palSub.PartProcessNumber;
 
             var matIDs = new Queue<long>(
-              palletUnresolvedFaces.Contains(palSub.PartProcessNumber)
+              palletUnresolvedFaces.Contains(0)
+              || palletUnresolvedFaces.Contains(palSub.PartProcessNumber)
                 ? []
                 : FindMatIDsFromOldCycles(
                   oldCycles,
@@ -668,7 +673,7 @@ namespace MazakMachineInterface
         }
       }
 
-      return new CurrentStatus()
+      var status = new CurrentStatus()
       {
         Revision = 0,
         TimeOfCurrentStatusUTC = utcNow,
@@ -687,6 +692,11 @@ namespace MazakMachineInterface
             .ToHashSet()
         ),
       };
+      foreach (
+        var diagnostic in diagnostics.OrderBy(alarm => alarm.Message, StringComparer.Ordinal)
+      )
+        status = status.AddAlarm(diagnostic);
+      return status;
     }
 
     private static void CalculateMaxProcAndPath(
@@ -949,7 +959,7 @@ namespace MazakMachineInterface
       TimeSpan? elapsedLoadTime,
       IList<InProcessMaterial> material,
       IReadOnlyDictionary<string, CurrentJob> jobsByUniq,
-      List<BlackMaple.MachineFramework.LogEntry> oldCycles,
+      IReadOnlyList<BlackMaple.MachineFramework.LogEntry> oldCycles,
       IReadOnlyDictionary<long, long> removals,
       IReadOnlyDictionary<string, int> partNameToNumProc,
       FMSSettings fmsSettings,

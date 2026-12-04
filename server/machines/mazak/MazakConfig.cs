@@ -109,7 +109,8 @@ namespace MazakMachineInterface
       public PalletBasketLoadUnloadCompletion? BasketCompletion { get; init; }
     }
 
-    // Exact details were expected but unavailable. A required load stays pending.
+    // Exact details were expected but unavailable. The station policy determines whether ordinary
+    // material selection is allowed.
     public sealed record UnableToResolve(string Reason) : MazakLoadUnloadResolution;
   }
 
@@ -198,17 +199,17 @@ namespace MazakMachineInterface
     // The callback must only read the repository and supply a resolution; it must not write FMS or
     // close external occurrences. The translator commits; external reconciliation can observe it.
     // In the default policy, missing, invalid, or unsuccessful resolutions retain ordinary
-    // translation. A required resolution or an explicit unidentified load leaves an
-    // unrecorded group pending.
+    // translation. Failed exact-only or explicitly unidentified visits are recorded as
+    // discrepancies and the translator continues with later events.
     public Func<
       IRepository,
       MazakLoadUnloadContext,
       MazakLoadUnloadResolution
     >? ResolveLoadUnloadTransaction { get; init; }
 
-    // A load at one of these Insight stations must use an explicit resolution. A failed
-    // resolution leaves the CSV group pending and cannot select material from ordinary queues.
-    public ImmutableHashSet<int> LoadStationsRequiringResolution { get; init; } = [];
+    // Ordinary material selection is disabled for transfers at these Insight stations.
+    // A failed resolution does not prevent later controller events from being processed.
+    public ImmutableHashSet<int> ExactLoadUnloadStations { get; init; } = [];
 
     // Optional quiet periods keyed by Insight load station number. Mazak publishes the face CSVs
     // together at visit completion. A padded interval and a fresh scan of the same trailing group

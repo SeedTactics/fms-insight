@@ -712,6 +712,38 @@ namespace BlackMaple.MachineFramework
 
     // Pallets and baskets share the Pallet column. Event numbers 116-128 identify basket
     // history, including retired basket events that load as GeneralMessage.
+    public ImmutableList<LogEntry> GetPalletLogEntries(int pallet, LogType type, string result)
+    {
+      using var trans = _connection.BeginTransaction();
+      using var cmd = _connection.CreateCommand();
+      cmd.Transaction = trans;
+      cmd.CommandText =
+        "SELECT Counter, Pallet, StationLoc, StationNum, Program, Start, TimeUTC, Result, EndOfRoute, Elapsed, ActiveTime, StationName, ForeignID "
+        + "FROM stations s WHERE Pallet = $pallet AND Result = $result AND StationLoc = $type AND "
+        + ignoreInvalidEventCondition
+        + " ORDER BY Counter";
+      cmd.Parameters.Add("pallet", SqliteType.Integer).Value = pallet;
+      cmd.Parameters.Add("type", SqliteType.Integer).Value = (int)type;
+      cmd.Parameters.Add("result", SqliteType.Text).Value = result;
+      using var reader = cmd.ExecuteReader();
+      return LoadLog(reader, trans).ToImmutableList();
+    }
+
+    public bool PalletFaceLoadedAfter(int pallet, int face, long counter)
+    {
+      using var cmd = _connection.CreateCommand();
+      cmd.CommandText =
+        "SELECT EXISTS (SELECT 1 FROM stations s "
+        + "WHERE Pallet = $pallet AND Result = 'LOAD' AND StationLoc = $type AND Start = 0 AND s.Counter > $counter AND "
+        + ignoreInvalidEventCondition
+        + " AND EXISTS (SELECT 1 FROM stations_mat m WHERE m.Counter = s.Counter AND m.Face = $face))";
+      cmd.Parameters.Add("pallet", SqliteType.Integer).Value = pallet;
+      cmd.Parameters.Add("face", SqliteType.Integer).Value = face;
+      cmd.Parameters.Add("type", SqliteType.Integer).Value = (int)LogType.LoadUnloadCycle;
+      cmd.Parameters.Add("counter", SqliteType.Integer).Value = counter;
+      return (long)cmd.ExecuteScalar() != 0;
+    }
+
     // Loads the current pallet cycle, which is all events from the last Result = "PalletCycle"
     public List<LogEntry> CurrentPalletLog(int pallet, bool includeLastPalletCycleEvt = false)
     {

@@ -51,6 +51,10 @@ namespace MazakMachineInterface
     private readonly ImmutableList<ToolPocketRow> tools;
     private readonly DateTime? observationTimeUtc;
     private readonly Func<IReadOnlyList<LogEntry>, bool> closeTrailingLoadUnload;
+    private ImmutableDictionary<int, ImmutableHashSet<int>> unrecordedFaces = ImmutableDictionary<
+      int,
+      ImmutableHashSet<int>
+    >.Empty;
 
     private LogTranslation(
       IRepository repo,
@@ -145,7 +149,8 @@ namespace MazakMachineInterface
     {
       public required bool StoppedBecauseRecentMachineEvent { get; init; }
       public required int? PalletWithMostRecentEventAsLoadUnloadEnd { get; init; }
-      public MazakLoadResolutionBlock BlockedLoadResolution { get; init; }
+      public ImmutableList<MazakUnaccountedVisit> UnaccountedVisits { get; init; } = [];
+      internal ImmutableList<MazakUnaccountedVisit> UnrecordedVisits { get; init; } = [];
       public required bool PalletStatusChanged { get; init; }
     }
 
@@ -236,44 +241,62 @@ namespace MazakMachineInterface
     {
       var stoppedFromMcEvt = false;
       int? palForFinalEvts = null;
-      MazakLoadResolutionBlock blocked = null;
+      var unaccounted = ImmutableList.CreateBuilder<MazakUnaccountedVisit>();
+      var unrecorded = ImmutableList.CreateBuilder<MazakUnaccountedVisit>();
 
       foreach (var e in ChunkLulEvents(mazakData.Logs))
       {
         if (e.LulEndChunk != null)
         {
           var records = e.LulEndChunk;
+          var requiresResolution = records.Any(entry =>
+            RequiresExactResolution(mazakConfig, entry)
+          );
           string reason;
           try
           {
-            reason = HandleLoadEnd(records);
+            reason = HandleLoadEnd(records, ref requiresResolution);
           }
           catch (Exception ex)
           {
             Log.Error(ex, "Error translating log event at time {t}", records[0].TimeUTC);
-            if (!RequiresLoadResolution(records))
+            if (!requiresResolution)
               continue;
             reason = ex.Message;
           }
           if (reason is not null)
           {
-            var load = records.FirstOrDefault(e => RequiresLoadResolution(mazakConfig, e))
-              ?? records.FirstOrDefault(e => e.Code == LogCode.LoadEnd)
+            var transfer = records.FirstOrDefault(e => RequiresExactResolution(mazakConfig, e))
               ?? records[0];
-            blocked = new MazakLoadResolutionBlock
+            var visit = new MazakUnaccountedVisit
             {
               Controller = string.IsNullOrWhiteSpace(mazakConfig.CsvLogSource)
                 ? "Mazak"
                 : mazakConfig.CsvLogSource,
-              LoadStation = mazakConfig.TranslateLoadStationNumber(load.StationNumber),
-              Pallet = mazakConfig.TranslatePalletNumber(load.Pallet),
-              CsvFiles = records
-                .Select(e => e.ForeignID[mazakConfig.CsvLogForeignIDPrefix.Length..])
-                .ToImmutableList(),
+              LoadStation = HasMappedLoadStation(mazakConfig, transfer)
+                ? mazakConfig.TranslateLoadStationNumber(transfer.StationNumber)
+                : transfer.StationNumber,
+              Pallet = transfer.Pallet > 0 ? mazakConfig.TranslatePalletNumber(transfer.Pallet) : 0,
+              Transfers = records.ToImmutableList(),
               Reason = reason,
             };
-            palForFinalEvts = load.Pallet;
-            break;
+            unaccounted.Add(visit);
+            try
+            {
+              visit.Record(repo);
+            }
+            catch (Exception ex)
+            {
+              Log.Error(ex, "Unable to record the Mazak visit discrepancy {@Visit}", visit);
+              unrecorded.Add(visit);
+              unrecordedFaces = unrecordedFaces.SetItem(
+                visit.Pallet,
+                unrecordedFaces
+                  .GetValueOrDefault(visit.Pallet, ImmutableHashSet<int>.Empty)
+                  .Union(records.Select(record => Math.Max(0, record.Process)))
+              );
+            }
+            continue;
           }
           try
           {
@@ -324,17 +347,33 @@ namespace MazakMachineInterface
       {
         StoppedBecauseRecentMachineEvent = stoppedFromMcEvt,
         PalletWithMostRecentEventAsLoadUnloadEnd = palForFinalEvts,
-        BlockedLoadResolution = blocked,
+        UnaccountedVisits = unaccounted.ToImmutable(),
+        UnrecordedVisits = unrecorded.ToImmutable(),
         PalletStatusChanged = palStChanged,
       };
     }
 
-    private string HandleLoadEnd(IReadOnlyList<LogEntry> es)
+    private string HandleLoadEnd(IReadOnlyList<LogEntry> es, ref bool requiresResolution)
     {
       int pallet = mazakConfig.TranslatePalletNumber(es[0].Pallet);
       int loadStation = mazakConfig.TranslateLoadStationNumber(es[0].StationNumber);
-      var requiresResolution = RequiresLoadResolution(es);
-      var cycle = pallet >= 1 ? repo.CurrentPalletLog(pallet) : [];
+      var cycle = ReadPalletHistory(pallet);
+      var unknownFaces = MazakMaterialHistory.UnaccountedFaces(
+        repo,
+        pallet,
+        es.SelectMany(e => new[] { e.Process, e.Process - 1 })
+      );
+      // Later visits on the same face may establish verified material again. Ordinary
+      // selection could turn the discrepancy into a guessed manufacturing receipt.
+      requiresResolution |= es.Any(e =>
+        unknownFaces.ContainsKey(e.Process)
+        || UnrecordedFace(pallet, e.Process)
+        || (
+          e.Code == LogCode.LoadEnd
+          && e.Process > 1
+          && (unknownFaces.ContainsKey(e.Process - 1) || UnrecordedFace(pallet, e.Process - 1))
+        )
+      );
       ImmutableList<MaterialToLoadOntoFace> exactLoads = null;
       ImmutableList<MaterialToUnloadFromFace> exactUnloads = null;
       PalletBasketLoadUnloadCompletion basketCompletion = null;
@@ -434,7 +473,7 @@ namespace MazakMachineInterface
       }
 
       if (requiresResolution)
-        return "This station requires an explicit load resolution.";
+        return "No verified material was supplied for the transfer.";
       RecordLoadUnload(FindMatToLoad(es, cycle), FindMatToUnload(es, cycle), null);
       return null;
 
@@ -464,17 +503,15 @@ namespace MazakMachineInterface
       }
     }
 
-    private bool RequiresLoadResolution(IReadOnlyList<LogEntry> es) =>
-      !mazakConfig.LoadStationsRequiringResolution.IsEmpty
-      && es.Any(e => RequiresLoadResolution(mazakConfig, e));
+    private static bool HasMappedLoadStation(MazakConfig config, LogEntry e) =>
+      config.LoadStationNumbers is not { } stations
+      || e.StationNumber > 0 && e.StationNumber <= stations.Count;
 
-    internal static bool RequiresLoadResolution(MazakConfig config, LogEntry e) =>
-      e.Code == LogCode.LoadEnd
-      && (
-        config.LoadStationNumbers is not { } stations
-        || e.StationNumber > 0 && e.StationNumber <= stations.Count
-      )
-      && config.LoadStationsRequiringResolution.Contains(
+    internal static bool RequiresExactResolution(MazakConfig config, LogEntry e) =>
+      !config.ExactLoadUnloadStations.IsEmpty
+      && (e.Code is LogCode.LoadEnd or LogCode.UnloadEnd)
+      && HasMappedLoadStation(config, e)
+      && config.ExactLoadUnloadStations.Contains(
         config.TranslateLoadStationNumber(e.StationNumber)
       );
 
@@ -697,7 +734,7 @@ namespace MazakMachineInterface
       var eventPallet = Math.Max(0, translatedPallet);
       var cycle = new List<MWI.LogEntry>();
       if (translatedPallet >= 1)
-        cycle = repo.CurrentPalletLog(translatedPallet);
+        cycle = ReadPalletHistory(translatedPallet);
 
       Log.Debug(
         "Handling mazak event {@event} with pallets {@palletPos} with {@contents}",
@@ -988,6 +1025,29 @@ namespace MazakMachineInterface
     #endregion
 
     #region Material
+    private bool UnrecordedFace(int pallet, int face) =>
+      unrecordedFaces.TryGetValue(pallet, out var faces)
+      && (faces.Contains(0) || faces.Contains(face));
+
+    private List<MWI.LogEntry> ReadPalletHistory(int pallet)
+    {
+      if (pallet <= 0)
+        return [];
+      var history = MazakMaterialHistory.WithoutStalePalletMaterial(repo.CurrentPalletLog(pallet));
+      return unrecordedFaces.TryGetValue(pallet, out var faces)
+        ? history
+          .Select(entry =>
+            entry with
+            {
+              Material = entry
+                .Material.Where(m => !faces.Contains(0) && !faces.Contains(m.Face))
+                .ToImmutableList(),
+            }
+          )
+          .ToList()
+        : history as List<MWI.LogEntry> ?? history.ToList();
+    }
+
     private List<MWI.LogMaterial> GetAllMaterialOnPallet(IList<MWI.LogEntry> oldEvents)
     {
       var removals = MazakMaterialHistory.LoadRemovalCounters(
@@ -999,21 +1059,19 @@ namespace MazakMachineInterface
       return oldEvents
         .Where(e => !e.StartOfCycle && e.LogType is LogType.LoadUnloadCycle or LogType.MachineCycle)
         .OrderBy(e => e.Counter)
-        .Aggregate(
-          ImmutableDictionary<long, LogMaterial>.Empty,
-          (current, e) =>
-            e.Result == "LOAD" || e.LogType == LogType.MachineCycle
-              ? current.SetItems(
-                e.Material.Where(m =>
-                    e.LogType != LogType.MachineCycle || !current.ContainsKey(m.MaterialID)
-                  )
-                  .Where(m =>
-                    !MazakMaterialHistory.WasRemovedAfter(removals, m.MaterialID, e.Counter)
-                  )
-                  .Select(m => KeyValuePair.Create(m.MaterialID, m))
-              )
-            : e.Result == "UNLOAD" ? current.RemoveRange(e.Material.Select(m => m.MaterialID))
-            : current
+        .Aggregate(ImmutableDictionary<long, LogMaterial>.Empty, (current, e) =>
+          e.Result == "LOAD" || e.LogType == LogType.MachineCycle
+            ? current.SetItems(
+              e.Material.Where(m =>
+                  e.LogType != LogType.MachineCycle || !current.ContainsKey(m.MaterialID)
+                )
+                .Where(m =>
+                  !MazakMaterialHistory.WasRemovedAfter(removals, m.MaterialID, e.Counter)
+                )
+                .Select(m => KeyValuePair.Create(m.MaterialID, m))
+            )
+          : e.Result == "UNLOAD" ? current.RemoveRange(e.Material.Select(m => m.MaterialID))
+          : current
         )
         .Values.Where(m => !repo.IsMaterialInQueue(m.MaterialID))
         .OrderBy(m => m.MaterialID)
@@ -1027,8 +1085,15 @@ namespace MazakMachineInterface
       public string PartName { get; set; }
     }
 
-    private List<LogMaterialAndPath> GetMaterialOnPallet(LogEntry e, IList<MWI.LogEntry> oldEvents)
+    private List<LogMaterialAndPath> GetMaterialOnPallet(
+      LogEntry e,
+      IReadOnlyList<MWI.LogEntry> oldEvents
+    )
     {
+      var pallet = mazakConfig.TranslatePalletNumber(e.Pallet);
+      var unknownFaces = MazakMaterialHistory.UnaccountedFaces(repo, pallet, [e.Process]);
+      if (UnrecordedFace(pallet, e.Process) || unknownFaces.ContainsKey(e.Process))
+        return [];
       FindSchedule(e.FullPartName, e.Process, out string unique, out int numProc, out int jobProc);
 
       var byMatId = ParseMaterialFromPreviousEvents(
@@ -1102,7 +1167,7 @@ namespace MazakMachineInterface
       string jobPartName,
       int proc,
       bool isUnloadEnd,
-      IList<MWI.LogEntry> oldEvents
+      IReadOnlyList<MWI.LogEntry> oldEvents
     )
     {
       var byMatId = new SortedList<long, EventLogMaterial>();
@@ -1502,7 +1567,7 @@ namespace MazakMachineInterface
         var pallet = mazakConfig.TranslatePalletNumber(pal.PalletNumber);
         if (mazakConfig.CanQuarantineMissingMaterial?.Invoke(pallet) == false)
           continue;
-        var oldEvts = repo.CurrentPalletLog(pallet);
+        var oldEvts = ReadPalletHistory(pallet);
 
         // start with everything on the pallet
         List<LogMaterial> matsOnPal = GetAllMaterialOnPallet(oldEvts);

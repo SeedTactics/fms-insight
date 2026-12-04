@@ -60,7 +60,7 @@ public class LoadStationMapSpec
     {
       DBType = MazakDbType.MazakSmooth,
       LoadStationNumbers = [10, 30],
-      LoadStationsRequiringResolution = [30],
+      ExactLoadUnloadStations = [30],
       ResolveLoadUnloadTransaction = (_, _) => new MazakLoadUnloadResolution.NotApplicable(),
       TrailingLoadUnloadQuietPeriods = ImmutableDictionary<int, TimeSpan>.Empty.Add(
         30,
@@ -76,12 +76,12 @@ public class LoadStationMapSpec
         },
         valid with
         {
-          LoadStationsRequiringResolution = [2],
+          ExactLoadUnloadStations = [2],
         },
         valid with
         {
           LoadStationNumbers = null,
-          LoadStationsRequiringResolution = [0],
+          ExactLoadUnloadStations = [0],
         },
         valid with
         {

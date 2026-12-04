@@ -72,6 +72,8 @@ namespace BlackMaple.MachineFramework
     );
     IEnumerable<LogEntry> GetLogForSerial(string serial);
     IEnumerable<LogEntry> GetLogForWorkorder(string workorder);
+    ImmutableList<LogEntry> GetPalletLogEntries(int pallet, LogType type, string result);
+    bool PalletFaceLoadedAfter(int pallet, int face, long counter);
     List<LogEntry> CurrentPalletLog(int pallet, bool includeLastPalletCycleEvt = false);
     List<LogEntry> CurrentBasketLog(int basketId, bool includeLastCycleEvt = false);
 

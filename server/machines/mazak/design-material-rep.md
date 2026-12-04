@@ -84,13 +84,12 @@ Keep the quarantine disposition through any intermediate basket. `GetJobProducti
 these tracking IDs from entries and completions for their lifetime. The event history and native
 Mazak counts continue to describe the physical work. [Job quantities](design-quantity-ownership.md)
 
-Enable `LoadStationsRequiringResolution` for stations where ordinary queue selection would attribute
-the load to the wrong pieces. When a required load cannot be recorded, subsequent polls retry that
-group. An explicit unidentified load also leaves the group pending if validation or recording fails.
-Later CSVs and synchronization actions on that controller wait, including those for its other
-stations. Status reports the controller, station, pallet, files, and reason. Faces affected by
-unprocessed transfers show controller quantities with unknown material identities, including on
-rebuild from the retained observation. A permanent route or resolver error requires intervention.
+Enable `ExactLoadUnloadStations` where ordinary material selection could attribute transfers to the
+wrong pieces. If an exact-only visit or an explicitly unidentified load cannot be recorded, Insight
+records the discrepancy with the controller, station, pallet, CSVs and reason, and continues
+processing later events. The discrepancy earns no production credit and leaves queued material
+untouched. Affected faces show the controller quantities with unknown identities until a verified
+load establishes a new assignment. Other faces use their recorded history.
 
 ## Schedule quantity and rework
 

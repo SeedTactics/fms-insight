@@ -41,15 +41,6 @@ using BlackMaple.MachineFramework;
 
 namespace MazakMachineInterface;
 
-public sealed record MazakLoadResolutionBlock
-{
-  public required string Controller { get; init; }
-  public required int LoadStation { get; init; }
-  public required int Pallet { get; init; }
-  public required ImmutableList<string> CsvFiles { get; init; }
-  public required string Reason { get; init; }
-}
-
 public record MazakState : ICellState
 {
   public required bool StateUpdated { get; init; }
@@ -58,10 +49,11 @@ public record MazakState : ICellState
   public required CurrentStatus CurrentStatus { get; init; }
   public required MazakAllDataAndLogs AllData { get; init; }
 
-  // Insight pallet number of the trailing or blocked load/unload group. Retain this context
+  // Insight pallet number of the trailing load/unload group. Retain this context
   // alongside AllData when rebuilding status against newer repository facts without replaying logs.
   public int? PalletWithUnprocessedUnloads { get; init; }
-  public MazakLoadResolutionBlock? BlockedLoadResolution { get; init; }
+  public ImmutableList<MazakUnaccountedVisit> UnaccountedVisits { get; init; } = [];
+  internal ImmutableList<MazakUnaccountedVisit> UnrecordedVisits { get; init; } = [];
   internal string? MachineGroupName { get; init; }
   internal ImmutableList<CurrentStatusAlarm> IngestionDiagnostics { get; init; } = [];
 }
@@ -136,17 +128,17 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
     this.timeProvider = timeProvider;
     bool HasLoadStation(int station) =>
       station > 0 && (mazakConfig.LoadStationNumbers?.Contains(station) ?? true);
-    if (mazakConfig.LoadStationsRequiringResolution.Any(station => !HasLoadStation(station)))
+    if (mazakConfig.ExactLoadUnloadStations.Any(station => !HasLoadStation(station)))
       throw new ArgumentException(
-        "Explicit load resolution requires mapped Insight load station numbers.",
+        "Exact load/unload stations must use mapped Insight load station numbers.",
         nameof(mazakConfig)
       );
     if (
-      !mazakConfig.LoadStationsRequiringResolution.IsEmpty
+      !mazakConfig.ExactLoadUnloadStations.IsEmpty
       && mazakConfig.ResolveLoadUnloadTransaction is null
     )
       throw new ArgumentException(
-        "Stations that require explicit load resolution need a resolver.",
+        "Exact load/unload stations need a resolver.",
         nameof(mazakConfig)
       );
     if (
@@ -428,17 +420,7 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       is { } rawPallet
       ? mazakConfig.TranslatePalletNumber(rawPallet)
       : (int?)null;
-    var diagnostics = ImmutableList<CurrentStatusAlarm>.Empty;
-    if (evtResults.BlockedLoadResolution is { } blocked)
-      diagnostics = diagnostics.Add(
-        new CurrentStatusAlarm
-        {
-          Code = "mazak-load-resolution-blocked",
-          Message =
-            $"{blocked.Controller} could not record load station {blocked.LoadStation}, pallet {blocked.Pallet}, CSV {string.Join(", ", blocked.CsvFiles)}. {blocked.Reason}",
-          Impact = AlarmImpact.Informational,
-        }
-      );
+    var diagnostics = evtResults.UnaccountedVisits.Select(visit => visit.Alarm()).ToImmutableList();
     if (lastToolReadFailed)
       diagnostics = diagnostics.Add(
         new CurrentStatusAlarm
@@ -456,8 +438,8 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       machineGroupName,
       palletWithUnprocessedUnloads,
       acquisition.StartedAtUtc,
-      evtResults.BlockedLoadResolution,
-      diagnostics
+      diagnostics,
+      evtResults.UnrecordedVisits
     );
     var result = new MazakReconciliation
     {
@@ -479,7 +461,8 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
         CurrentStatus = status,
         AllData = mazakData,
         PalletWithUnprocessedUnloads = palletWithUnprocessedUnloads,
-        BlockedLoadResolution = evtResults.BlockedLoadResolution,
+        UnaccountedVisits = evtResults.UnaccountedVisits,
+        UnrecordedVisits = evtResults.UnrecordedVisits,
         MachineGroupName = machineGroupName,
         IngestionDiagnostics = diagnostics,
       },
@@ -501,8 +484,8 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       machineGroupName ?? state.MachineGroupName ?? BuildCurrentStatus.FindMachineGroupName(db),
       state.PalletWithUnprocessedUnloads,
       state.CurrentStatus.TimeOfCurrentStatusUTC,
-      state.BlockedLoadResolution,
-      state.IngestionDiagnostics
+      state.IngestionDiagnostics,
+      state.UnrecordedVisits
     );
 
   private CurrentStatus ProjectStatus(
@@ -511,8 +494,8 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
     string machineGroupName,
     int? pendingPallet,
     DateTime observedAtUtc,
-    MazakLoadResolutionBlock? blocked,
-    ImmutableList<CurrentStatusAlarm> diagnostics
+    ImmutableList<CurrentStatusAlarm> diagnostics,
+    ImmutableList<MazakUnaccountedVisit> unrecordedVisits
   )
   {
     var status = BuildCurrentStatus.Build(
@@ -523,11 +506,12 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       machineGroupName,
       pendingPallet,
       observedAtUtc,
-      blocked
+      unrecordedVisits
     );
     status = mazakConfig.AdjustCurrentStatus?.Invoke(db, status) ?? status;
     foreach (var diagnostic in diagnostics)
-      status = status.AddAlarm(diagnostic);
+      if (status.AlarmDetails?.Contains(diagnostic) != true)
+        status = status.AddAlarm(diagnostic);
     return status;
   }
 
