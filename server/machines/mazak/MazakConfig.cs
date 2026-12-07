@@ -62,6 +62,8 @@ namespace MazakMachineInterface
     public required ImmutableList<MazakLoadUnloadFace> Loads { get; init; }
     public required ImmutableList<MazakLoadUnloadFace> Unloads { get; init; }
     public required ImmutableList<BlackMaple.MachineFramework.LogEntry> CurrentPalletLog { get; init; }
+
+    // Native Mazak faces whose current material identities cannot be established.
     public ImmutableHashSet<int> UnaccountedPalletFaces { get; init; } = [];
   }
 
@@ -70,8 +72,9 @@ namespace MazakMachineInterface
   {
     public required ImmutableList<long> MaterialIds { get; init; }
 
-    // Use the controller's confirmed quantity and route to track the pieces through quarantine.
-    // The resolver leaves MaterialIds empty for an unidentified load.
+    // If true, Insight allocates new material IDs and marks them for quarantine;
+    // MaterialIds must be empty. If false, MaterialIds must identify all loaded pieces.
+    // Return UnableToResolve if neither is possible.
     public bool TrackUnidentifiedMaterial { get; init; }
 
     // LOAD ProgramDetails: callers own key namespacing and must avoid framework-reserved keys.
@@ -86,8 +89,10 @@ namespace MazakMachineInterface
       UnloadDestination?
     > MaterialIDToDestination { get; init; }
 
-    // The controller emptied a previously unaccounted face. Leave the destination map empty.
-    // The same completed visit must establish the verified replacement load for that face.
+    // If true, record the unload without material IDs or production credit;
+    // MaterialIDToDestination must be empty. The same visit must establish a
+    // verified replacement load on the previously unaccounted face.
+    // If false, supply the identities and destinations of all unloaded pieces.
     public bool MaterialUnaccounted { get; init; }
 
     // UNLOAD ProgramDetails: callers own key namespacing and must avoid framework-reserved keys.
@@ -212,14 +217,16 @@ namespace MazakMachineInterface
       MazakLoadUnloadResolution
     >? ResolveLoadUnloadTransaction { get; init; }
 
-    // Ordinary material selection is disabled for transfers at these Insight stations.
-    // A failed resolution does not prevent later controller events from being processed.
+    // Insight load station numbers where the resolver must account for every transfer,
+    // such as robot stations where ordinary material selection could pick the wrong pieces.
+    // A failed resolution records a discrepancy instead of falling back to ordinary
+    // material selection. Later controller events continue to be processed.
     public ImmutableHashSet<int> ExactLoadUnloadStations { get; init; } = [];
 
-    // Optional quiet periods keyed by Insight load station number. Mazak publishes the face CSVs
-    // together at visit completion. A padded interval and a fresh scan of the same trailing group
-    // let that batch settle. An empty scan cannot start the interval. Other stations wait for a
-    // later event.
+    // Optional quiet periods keyed by Insight load station number. Allow a trailing
+    // load/unload group to be processed without waiting for another controller event.
+    // Choose an interval long enough for all CSVs from a visit to become visible.
+    // Stations not configured here retain the default behavior of waiting for a later event.
     public ImmutableDictionary<int, TimeSpan> TrailingLoadUnloadQuietPeriods { get; init; } =
       ImmutableDictionary<int, TimeSpan>.Empty;
 
