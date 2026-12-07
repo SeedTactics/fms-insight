@@ -410,6 +410,9 @@ namespace BlackMaple.FMSInsight.Client
     [System.Text.Json.Serialization.JsonPropertyName("Serial")]
     public string? Serial { get; init; } = default!;
 
+    [System.Text.Json.Serialization.JsonPropertyName("Unidentified")]
+    public bool? Unidentified { get; init; } = default!;
+
     [System.Text.Json.Serialization.JsonPropertyName("Paths")]
     public System.Collections.Immutable.ImmutableDictionary<string, int>? Paths { get; init; } =
       default!;

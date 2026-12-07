@@ -546,26 +546,17 @@ namespace BlackMaple.MachineFramework
       using var cmd = _connection.CreateCommand();
       cmd.Transaction = trans;
       cmd.CommandText =
-        // Establish identity once per piece in this job, even when it has many machining events.
-        "WITH job_material AS MATERIALIZED (SELECT m.MaterialID, NOT EXISTS ("
-        + "SELECT 1 FROM stations_mat source "
-        + "JOIN program_details d ON d.Counter = source.Counter AND d.Key = $unidentified AND d.Value = '1' "
-        + "JOIN stations load ON load.Counter = source.Counter "
-        + "WHERE source.MaterialID = m.MaterialID AND load.StationLoc = $pallet AND load.Start = 0 AND load.Result = 'LOAD'"
-        + ") AS Identified FROM matdetails m WHERE m.UniqueStr = $uniq) "
-        + "SELECT s.StationLoc, s.TimeUTC, s.Result, sm.MaterialID, sm.Process, mp.Path, m.Identified "
-        + "FROM job_material m "
+        "SELECT s.StationLoc, s.TimeUTC, s.Result, sm.MaterialID, sm.Process, mp.Path, m.Unidentified "
+        + "FROM matdetails m "
         + "JOIN stations_mat sm ON sm.MaterialID = m.MaterialID "
         + "JOIN stations s ON s.Counter = sm.Counter "
         + "LEFT JOIN mat_path_details mp ON mp.MaterialID = sm.MaterialID AND mp.Process = sm.Process "
-        + "WHERE (s.Start = 0 OR s.StationLoc = $machine) "
+        + "WHERE m.UniqueStr = $uniq AND (s.Start = 0 OR s.StationLoc = $machine) "
         + "AND s.StationLoc IN ($pallet, $basket, $machine)";
       cmd.Parameters.Add("uniq", SqliteType.Text).Value = jobUnique;
       cmd.Parameters.Add("pallet", SqliteType.Integer).Value = (int)LogType.LoadUnloadCycle;
       cmd.Parameters.Add("basket", SqliteType.Integer).Value = (int)LogType.BasketLoadUnload;
       cmd.Parameters.Add("machine", SqliteType.Integer).Value = (int)LogType.MachineCycle;
-      cmd.Parameters.Add("$unidentified", SqliteType.Text).Value =
-        MaterialToLoadOntoFace.UnidentifiedMaterialKey;
 
       var entryIds = ImmutableHashSet.CreateBuilder<long>();
       var completed = ImmutableDictionary.CreateBuilder<(int Process, int Path), int>();
@@ -579,13 +570,13 @@ namespace BlackMaple.MachineFramework
         var result = reader.GetString(2);
         var materialId = reader.GetInt64(3);
         var process = reader.GetInt32(4);
-        var verifiedIdentity = reader.GetBoolean(6);
+        var eligibleForCredit = !reader.GetBoolean(6);
 
         // Actual machining establishes entry even when its preceding LOAD was unavailable.
         // This preserves the existing translator's exact-identity recovery without a synthetic
         // load event or renewed raw demand. A pallet UNLOAD also proves prior entry.
         if (
-          verifiedIdentity
+          eligibleForCredit
           && (
             type == LogType.MachineCycle
             || type == LogType.LoadUnloadCycle && result == "UNLOAD"
@@ -604,7 +595,7 @@ namespace BlackMaple.MachineFramework
         {
           if (lastUnload == null || time > lastUnload.Value)
             lastUnload = time;
-          if (verifiedIdentity)
+          if (eligibleForCredit)
           {
             var path = reader.IsDBNull(5) ? 1 : reader.GetInt32(5);
             var key = (Process: process, Path: path);
@@ -2530,14 +2521,11 @@ namespace BlackMaple.MachineFramework
               trans,
               unidentified.JobUnique,
               unidentified.PartName,
-              unidentified.NumProcesses
+              unidentified.NumProcesses,
+              unidentified: true
             )
           )
           .ToImmutableList(),
-        AdditionalData = (face.AdditionalData ?? ImmutableDictionary<string, string>.Empty).SetItem(
-          MaterialToLoadOntoFace.UnidentifiedMaterialKey,
-          "1"
-        ),
       };
     }
 
@@ -4921,18 +4909,25 @@ namespace BlackMaple.MachineFramework
     #endregion
 
     #region Material IDs
-    private long AllocateMaterialID(IDbTransaction trans, string unique, string part, int numProc)
+    private long AllocateMaterialID(
+      IDbTransaction trans,
+      string unique,
+      string part,
+      int numProc,
+      bool unidentified = false
+    )
     {
       using (var cmd = _connection.CreateCommand())
       {
         ((IDbCommand)cmd).Transaction = trans;
         cmd.CommandText =
-          "INSERT INTO matdetails(UniqueStr, PartName, NumProcesses) VALUES ($uniq,$part,$numproc)";
+          "INSERT INTO matdetails(UniqueStr, PartName, NumProcesses, Unidentified) VALUES ($uniq,$part,$numproc,$unidentified)";
         cmd.Parameters.Add("uniq", SqliteType.Text).Value = string.IsNullOrEmpty(unique)
           ? DBNull.Value
           : unique;
         cmd.Parameters.Add("part", SqliteType.Text).Value = part;
         cmd.Parameters.Add("numproc", SqliteType.Integer).Value = numProc;
+        cmd.Parameters.Add("unidentified", SqliteType.Integer).Value = unidentified;
         cmd.ExecuteNonQuery();
 
         cmd.CommandText = "SELECT last_insert_rowid()";
@@ -5337,8 +5332,9 @@ namespace BlackMaple.MachineFramework
         using (var cmd = _connection.CreateCommand())
         {
           cmd.CommandText =
-            "INSERT OR REPLACE INTO matdetails(MaterialID, UniqueStr, PartName, NumProcesses) "
-            + " VALUES ($mid, $uniq, $part, $numproc)";
+            "INSERT OR REPLACE INTO matdetails(MaterialID, UniqueStr, PartName, NumProcesses, Unidentified) "
+            + "VALUES ($mid, $uniq, $part, $numproc, "
+            + "COALESCE((SELECT Unidentified FROM matdetails WHERE MaterialID = $mid), 0))";
           cmd.Parameters.Add("mid", SqliteType.Integer).Value = matID;
           cmd.Parameters.Add("uniq", SqliteType.Text).Value = string.IsNullOrEmpty(unique)
             ? DBNull.Value
@@ -5374,7 +5370,7 @@ namespace BlackMaple.MachineFramework
       {
         ((IDbCommand)cmd).Transaction = trans;
         cmd.CommandText =
-          "SELECT UniqueStr, PartName, NumProcesses, Workorder, Serial FROM matdetails WHERE MaterialID = $mat";
+          "SELECT UniqueStr, PartName, NumProcesses, Workorder, Serial, Unidentified FROM matdetails WHERE MaterialID = $mat";
         cmd.Parameters.Add("mat", SqliteType.Integer).Value = matID;
 
         MaterialDetails ret = null;
@@ -5390,6 +5386,7 @@ namespace BlackMaple.MachineFramework
               NumProcesses = (!reader.IsDBNull(2)) ? reader.GetInt32(2) : 0,
               Workorder = (!reader.IsDBNull(3)) ? reader.GetString(3) : null,
               Serial = (!reader.IsDBNull(4)) ? reader.GetString(4) : null,
+              Unidentified = reader.GetBoolean(5),
             };
           }
         }
@@ -5426,7 +5423,7 @@ namespace BlackMaple.MachineFramework
         ((IDbCommand)cmd).Transaction = trans;
         ((IDbCommand)cmd2).Transaction = trans;
         cmd.CommandText =
-          "SELECT MaterialID, UniqueStr, PartName, NumProcesses, Workorder FROM matdetails WHERE Serial = $ser";
+          "SELECT MaterialID, UniqueStr, PartName, NumProcesses, Workorder, Unidentified FROM matdetails WHERE Serial = $ser";
         cmd.Parameters.Add("ser", SqliteType.Text).Value = serial;
 
         cmd2.CommandText = "SELECT Process, Path FROM mat_path_details WHERE MaterialID = $mat";
@@ -5445,6 +5442,7 @@ namespace BlackMaple.MachineFramework
               NumProcesses = (!reader.IsDBNull(3)) ? reader.GetInt32(3) : 0,
               Workorder = (!reader.IsDBNull(4)) ? reader.GetString(4) : null,
               Serial = serial,
+              Unidentified = reader.GetBoolean(5),
             };
 
             cmd2.Parameters[0].Value = mat.MaterialID;
@@ -5479,7 +5477,7 @@ namespace BlackMaple.MachineFramework
       {
         cmd.Transaction = trans;
         cmd.CommandText =
-          "SELECT MaterialID, UniqueStr, PartName, NumProcesses, Serial FROM matdetails WHERE Workorder IS NOT NULL AND Workorder = $work";
+          "SELECT MaterialID, UniqueStr, PartName, NumProcesses, Serial, Unidentified FROM matdetails WHERE Workorder IS NOT NULL AND Workorder = $work";
         cmd.Parameters.Add("work", SqliteType.Text).Value = workorder;
 
         pathCmd.CommandText = "SELECT Process, Path FROM mat_path_details WHERE MaterialID = $mat";
@@ -5499,6 +5497,7 @@ namespace BlackMaple.MachineFramework
               NumProcesses = (!reader.IsDBNull(3)) ? reader.GetInt32(3) : 0,
               Serial = (!reader.IsDBNull(4)) ? reader.GetString(4) : null,
               Workorder = workorder,
+              Unidentified = reader.GetBoolean(5),
             };
 
             var paths = ImmutableDictionary<int, int>.Empty.ToBuilder();
@@ -5555,7 +5554,7 @@ namespace BlackMaple.MachineFramework
       {
         cmd.Transaction = trans;
         cmd.CommandText =
-          "SELECT MaterialID, PartName, NumProcesses, Serial, Workorder FROM matdetails WHERE UniqueStr = $uniq ORDER BY Workorder, Serial";
+          "SELECT MaterialID, PartName, NumProcesses, Serial, Workorder, Unidentified FROM matdetails WHERE UniqueStr = $uniq ORDER BY Workorder, Serial";
         cmd.Parameters.Add("uniq", SqliteType.Text).Value = jobUnique;
 
         pathCmd.CommandText = "SELECT Process, Path FROM mat_path_details WHERE MaterialID = $mat";
@@ -5575,6 +5574,7 @@ namespace BlackMaple.MachineFramework
               NumProcesses = (!reader.IsDBNull(2)) ? reader.GetInt32(2) : 0,
               Serial = (!reader.IsDBNull(3)) ? reader.GetString(3) : null,
               Workorder = (!reader.IsDBNull(4)) ? reader.GetString(4) : null,
+              Unidentified = reader.GetBoolean(5),
             };
 
             var paths = ImmutableDictionary<int, int>.Empty.ToBuilder();

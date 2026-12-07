@@ -41,7 +41,7 @@ namespace BlackMaple.MachineFramework
 {
   internal static class DatabaseSchema
   {
-    private const int Version = 46;
+    private const int Version = 47;
 
     #region Create
     public static void CreateTables(SqliteConnection connection, SerialSettings settings)
@@ -121,7 +121,7 @@ namespace BlackMaple.MachineFramework
           + "PartName TEXT NOT NULL, "
           + "NumProcesses INTEGER NOT NULL, "
           + "Serial TEXT, "
-          + "Workorder TEXT "
+          + "Workorder TEXT, Unidentified INTEGER NOT NULL DEFAULT 0"
           + ")";
         cmd.ExecuteNonQuery();
         cmd.CommandText =
@@ -540,6 +540,14 @@ namespace BlackMaple.MachineFramework
           {
             cmd.Transaction = trans;
             CreateSimStationTimeIndex(cmd);
+          }
+
+          if (curVersion < 47)
+          {
+            cmd.Transaction = trans;
+            cmd.CommandText =
+              "ALTER TABLE matdetails ADD COLUMN Unidentified INTEGER NOT NULL DEFAULT 0";
+            cmd.ExecuteNonQuery();
           }
 
           //update the version in the database

@@ -101,6 +101,10 @@ namespace BlackMaple.FMSInsight.Tests
           sql1 = sql1.Replace("Face TEXT", "Face INTEGER");
         }
 
+        // ADD COLUMN preserves whitespace before the original closing parenthesis.
+        if (name == "matdetails")
+          sql1 = sql1.Replace("Workorder TEXT ,", "Workorder TEXT,");
+
         sql1.ShouldBe(sql2);
       }
     }
@@ -125,12 +129,12 @@ namespace BlackMaple.FMSInsight.Tests
       using (var versionCmd = conn1.CreateCommand())
       {
         versionCmd.CommandText = "SELECT ver FROM version";
-        ((long)versionCmd.ExecuteScalar()).ShouldBe(46);
+        ((long)versionCmd.ExecuteScalar()).ShouldBe(47);
       }
       using (var versionCmd = memDb.CreateCommand())
       {
         versionCmd.CommandText = "SELECT ver FROM version";
-        ((long)versionCmd.ExecuteScalar()).ShouldBe(46);
+        ((long)versionCmd.ExecuteScalar()).ShouldBe(47);
       }
 
       CheckSchema(conn1, memDb);
@@ -1039,7 +1043,8 @@ namespace BlackMaple.FMSInsight.Tests
         cmd.ExecuteNonQuery();
         cmd.CommandText = "UPDATE stations SET CorrelationId = 'correlation-1'";
         cmd.ExecuteNonQuery();
-        cmd.CommandText = "UPDATE version SET ver = 43";
+        cmd.CommandText =
+          "ALTER TABLE matdetails DROP COLUMN Unidentified; UPDATE version SET ver = 43";
         cmd.ExecuteNonQuery();
         cmd.CommandText = "DROP INDEX sim_station_end_time";
         cmd.ExecuteNonQuery();
@@ -1104,7 +1109,8 @@ namespace BlackMaple.FMSInsight.Tests
       connection.Open();
       using (var command = connection.CreateCommand())
       {
-        command.CommandText = "DROP INDEX sim_station_end_time; UPDATE version SET ver = 45";
+        command.CommandText =
+          "DROP INDEX sim_station_end_time; ALTER TABLE matdetails DROP COLUMN Unidentified; UPDATE version SET ver = 45";
         command.ExecuteNonQuery();
       }
       using var upgraded = RepositoryConfig.InitializeMemoryDB(
@@ -1125,6 +1131,41 @@ namespace BlackMaple.FMSInsight.Tests
         createTables: false,
         upgradeTables: true
       );
+    }
+  }
+
+  public sealed class Ver46UpgradeSpec
+  {
+    [Test]
+    public async System.Threading.Tasks.Task ExistingMaterialDefaultsToOrdinaryAllocation()
+    {
+      var guid = Guid.NewGuid();
+      using var created = RepositoryConfig.InitializeMemoryDB(null, guid);
+      long existing;
+      using (var db = created.OpenConnection())
+        existing = db.AllocateMaterialID("job", "part", 1);
+
+      using var connection = new SqliteConnection(
+        $"Data Source=file:${guid}?mode=memory&cache=shared"
+      );
+      connection.Open();
+      using var command = connection.CreateCommand();
+      command.CommandText =
+        "ALTER TABLE matdetails DROP COLUMN Unidentified; UPDATE version SET ver = 46";
+      command.ExecuteNonQuery();
+
+      using var upgraded = RepositoryConfig.InitializeMemoryDB(
+        null,
+        guid,
+        createTables: false,
+        upgradeTables: true
+      );
+      using var repository = upgraded.OpenConnection();
+      await Assert.That(repository.GetMaterialDetails(existing).Unidentified).IsFalse();
+      var next = repository.AllocateMaterialID("job", "part", 1);
+      await Assert.That(next).IsGreaterThan(existing);
+      await Assert.That(repository.GetMaterialDetails(next).Unidentified).IsFalse();
+      SchemaUpgradeSpec.Check(connection);
     }
   }
 

@@ -116,9 +116,18 @@ public sealed class JobProductionSummarySpec
     var load = logs.Single(e => e is { LogType: LogType.LoadUnloadCycle, Result: "LOAD" });
     var ids = load.Material.Select(m => m.MaterialID).ToArray();
     await Assert.That(ids.Distinct().Count()).IsEqualTo(2);
+    await Assert.That(db.GetMaterialDetails(known).Unidentified).IsFalse();
+    foreach (var id in ids)
+    {
+      await Assert.That(db.GetMaterialDetails(id).Unidentified).IsTrue();
+      db.CreateMaterialID(id, "updated-job", "updated-part", 2);
+      await Assert.That(db.GetMaterialDetails(id).JobUnique).IsEqualTo("updated-job");
+      db.SetDetailsForMaterialID(id, "job", "part", 2);
+      await Assert.That(db.GetMaterialDetails(id).Unidentified).IsTrue();
+    }
     await Assert
-      .That(load.ProgramDetails[MaterialToLoadOntoFace.UnidentifiedMaterialKey])
-      .IsEqualTo("1");
+      .That(db.GetMaterialForJobUnique("job").Where(m => m.Unidentified).Select(m => m.MaterialID))
+      .IsEquivalentTo(ids);
     await Assert
       .That(
         logs.Where(e => e.LogType == LogType.SignalQuarantine && e.LocationName == "quarantine")
@@ -126,6 +135,11 @@ public sealed class JobProductionSummarySpec
       )
       .IsEquivalentTo(ids);
     PalletUnload(db, ids, 2, time.AddMinutes(5));
+    var unidentifiedOnly = db.GetJobProductionSummary("job");
+    await Assert.That(unidentifiedOnly.AutomationEntryMaterialIds).IsEmpty();
+    await Assert.That(unidentifiedOnly.Completed).IsEmpty();
+    await Assert.That(unidentifiedOnly.LastUnloadTime).IsEqualTo(time.AddMinutes(5));
+    await Assert.That(unidentifiedOnly.LastLoadUnloadTime).IsEqualTo(time.AddMinutes(5));
     PalletLoad(db, [known], 2, time.AddMinutes(6));
     PalletUnload(db, [known], 2, time.AddMinutes(10));
     var summary = db.GetJobProductionSummary("job");

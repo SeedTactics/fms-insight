@@ -1877,9 +1877,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
       var receipt = jobLog.MostRecentLogEntryForForeignID(load.ForeignID);
       var tracking = receipt.Material.Single().MaterialID;
       await Assert.That(tracking).IsEqualTo(queued + 1);
-      await Assert
-        .That(receipt.ProgramDetails[MaterialToLoadOntoFace.UnidentifiedMaterialKey])
-        .IsEqualTo("1");
+      await Assert.That(jobLog.GetMaterialDetails(tracking).Unidentified).IsTrue();
       await Assert.That(jobLog.IsMaterialInQueue(queued)).IsTrue();
       await Assert.That(jobLog.GetMaterialDetails(tracking + 1)).IsNull();
       await Assert

@@ -4217,6 +4217,9 @@
             "type": "string",
             "nullable": true
           },
+          "Unidentified": {
+            "type": "boolean"
+          },
           "Paths": {
             "type": "object",
             "nullable": true,

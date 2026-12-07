@@ -805,8 +805,6 @@ namespace BlackMaple.MachineFramework
 
   public record MaterialToLoadOntoFace
   {
-    public const string UnidentifiedMaterialKey = "UnidentifiedMaterial";
-
     public required ImmutableList<long> MaterialIDs { get; init; }
     public required int FaceNum { get; init; }
     public required int Process { get; init; }
