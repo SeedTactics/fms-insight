@@ -77,8 +77,7 @@ still track the physical pieces through subsequent manufacturing operations. The
 pieces require quarantine and must not receive production credit. The integration owns their
 physical routing, including preserving the quarantine disposition through intermediate baskets.
 Mazak's native counters and Insight's manufacturing history still reflect the physical work
-performed. When Insight cannot safely account for a transfer, it records a discrepancy rather than
-guessing identities, consuming unrelated queued material, or preventing further log ingestion.
+performed.
 
 ## FMS Insight owns forward progress
 
@@ -88,8 +87,12 @@ credit only to established material identities.
 
 Where material identities are established by an external system, ordinary material selection may
 assign the wrong pieces. When Insight cannot safely account for a transfer, it records a discrepancy
-rather than guessing identities or preventing further log ingestion. Losing track of one visit must
-not prevent tracking from being reestablished on a subsequent visit.
+rather than guessing identities, consuming unrelated queued material, or preventing further log
+ingestion. Losing track of one visit must not prevent tracking from being reestablished on a
+subsequent visit.
+
+Even when a discrepancy cannot be durably recorded, continuing production takes precedence over
+guaranteeing complete recovery of material tracking after a restart.
 
 ## Schedule quantity and rework
 

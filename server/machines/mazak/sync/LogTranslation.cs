@@ -268,6 +268,7 @@ namespace MazakMachineInterface
     {
       var stoppedFromMcEvt = false;
       int? palForFinalEvts = null;
+      string lastAttemptedFile = null;
       ImmutableHashSet<int> pendingExactFaces = [];
       var unaccounted = ImmutableList.CreateBuilder<MazakUnaccountedVisit>();
       var attemptedFiles = pendingVisits
@@ -292,6 +293,7 @@ namespace MazakMachineInterface
         else if (e.LulEndChunk != null)
         {
           var records = e.LulEndChunk;
+          lastAttemptedFile = records[^1].ForeignID;
           var requiresResolution = records.Any(entry =>
             RequiresExactResolution(mazakConfig, entry)
           );
@@ -363,6 +365,7 @@ namespace MazakMachineInterface
         }
         else if (e.NonLulEndEvt != null)
         {
+          lastAttemptedFile = e.NonLulEndEvt.ForeignID;
           try
           {
             if (!HandleNonLulEndEvent(e.NonLulEndEvt))
@@ -381,6 +384,11 @@ namespace MazakMachineInterface
           }
         }
       }
+
+      // A later event may have been recorded after a temporary repository failure. Give
+      // older pending writes one more chance before the caller acknowledges those CSVs.
+      if (lastAttemptedFile is not null && !pendingVisits.IsEmpty)
+        RetryPendingWrites(unaccounted, beforeForeignId: lastAttemptedFile);
 
       bool palStChanged = false;
       if (!stoppedFromMcEvt && !palForFinalEvts.HasValue)
@@ -412,11 +420,21 @@ namespace MazakMachineInterface
           .Any(receipt => PendingMazakVisit.IsCompletedTransfer(receipt, transfer, pallet, station))
       );
 
-    private void RetryPendingWrites(ImmutableList<MazakUnaccountedVisit>.Builder unaccounted)
+    private void RetryPendingWrites(
+      ImmutableList<MazakUnaccountedVisit>.Builder unaccounted,
+      string beforeForeignId = null
+    )
     {
       foreach (var pending in pendingVisits)
       {
         var visit = pending.Visit;
+        var lastForeignId = visit.Transfers[^1].ForeignID;
+        if (
+          beforeForeignId is not null
+          && StringComparer.Ordinal.Compare(lastForeignId, beforeForeignId) >= 0
+        )
+          continue;
+
         var retry = pending;
         try
         {
@@ -442,14 +460,14 @@ namespace MazakMachineInterface
               )
               .FirstOrDefault(log =>
                 !log.StartOfCycle
-                && StringComparer.Ordinal.Compare(visit.Transfers[^1].ForeignID, log.ForeignID) < 0
+                && StringComparer.Ordinal.Compare(lastForeignId, log.ForeignID) < 0
               );
             if (firstLaterLoad is not null)
               visit = visit with { PreviousPalletCounter = firstLaterLoad.Counter - 1 };
             retry = retry with { Visit = visit };
           }
           if (
-            !repo.GetLogEntriesForForeignID(visit.Transfers[^1].ForeignID)
+            !repo.GetLogEntriesForForeignID(lastForeignId)
               .Any(log => log.Pallet == visit.Pallet && MazakUnaccountedVisit.Read(log) is not null)
           )
             visit.Record(repo);

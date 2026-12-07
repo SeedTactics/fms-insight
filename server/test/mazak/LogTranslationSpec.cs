@@ -2283,11 +2283,89 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
       await Assert.That(visit.Transfers.Single()).IsEqualTo(load);
       await Assert.That(result.PalletWithMostRecentEventAsLoadUnloadEnd).IsNull();
       await Assert.That(raisedByEvent).IsEquivalentTo([FollowingEvent(time)]);
-      repository.Received(1).GetLogEntriesForForeignID(load.ForeignID);
+      repository.Received(2).GetLogEntriesForForeignID(load.ForeignID);
       repository
         .ReceivedWithAnyArgs(1)
         .RecordLoadUnloadComplete(null, null, null, null, 0, 0, default, default, null);
       repository.DidNotReceiveWithAnyArgs().GetMaterialInQueueByUnique(null, null);
+    }
+
+    [Test]
+    [Arguments(false, Categories = ["movement-recorded"])]
+    [Arguments(true, Categories = ["movement-notification-failed"])]
+    public async Task TransientDiscrepancyWriteRetriesBeforeAcknowledgingLaterCsv(
+      bool movementNotificationFails
+    )
+    {
+      AddTestJob("owned-job", "owned-part", [Process()]);
+      var material = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      var time = DateTime.UtcNow.AddHours(-1);
+      var original = LoadEndEvent(time, "owned-part") with { ForeignID = "LG001" };
+      var failed = original with { ForeignID = "LG003", TimeUTC = time.AddMinutes(2) };
+      var movement = FollowingEvent(failed.TimeUTC, pallet: 2) with { ForeignID = "LG004" };
+      mazakCfg = mazakCfg with
+      {
+        ExactLoadUnloadStations = [1],
+        CanQuarantineMissingMaterial = _ => false,
+        ResolveLoadUnloadTransaction = (_, visit) =>
+          visit.Loads.Single().ForeignId == original.ForeignID
+            ? ExactLoad(original.ForeignID, material)
+            : new MazakLoadUnloadResolution.UnableToResolve("Unverified source"),
+      };
+      TranslateChunk(original, FollowingEvent(time) with { ForeignID = "LG002" });
+
+      var native = ReplayNative(out var setLogs);
+      BlackMaple.MachineFramework.LogEntry discrepancyAtAcknowledgment = null;
+      native
+        .When(db => db.DeleteLogs(movement.ForeignID))
+        .Do(_ =>
+          discrepancyAtAcknowledgment = jobLog.MostRecentLogEntryForForeignID(failed.ForeignID)
+        );
+      var repository = FaultRepository.Wrap(jobLog, (method, _) =>
+        method == nameof(IRepository.RecordGeneralMessage)
+        && jobLog.MostRecentLogEntryForForeignID(movement.ForeignID) is null
+      );
+      if (movementNotificationFails)
+        _repoCfg.NewLogEntry += (entry, _, _) =>
+        {
+          if (entry.ForeignID == movement.ForeignID)
+            throw new InvalidOperationException("Movement notification failed after commit");
+        };
+      using (var sync = new MazakSync(native, settings, mazakCfg))
+      {
+        setLogs([failed, movement]);
+        var state = sync.CalculateCellState(repository);
+        var recordedMovement = jobLog.MostRecentLogEntryForForeignID(movement.ForeignID);
+        await Assert.That(state.StoppedBecauseRecentLogEvent).IsFalse();
+        await Assert.That(state.PendingVisits).IsEmpty();
+        await Assert
+          .That(MazakUnaccountedVisit.Read(discrepancyAtAcknowledgment)?.Transfers.Single())
+          .IsEqualTo(failed);
+        await Assert
+          .That(discrepancyAtAcknowledgment.Counter)
+          .IsGreaterThan(recordedMovement.Counter);
+        native.Received(1).DeleteLogs(movement.ForeignID);
+      }
+
+      var start = original with
+      {
+        Code = LogCode.MachineCycleStart,
+        ForeignID = "LG005",
+        TimeUTC = time.AddMinutes(4),
+      };
+      var end = start with
+      {
+        Code = LogCode.MachineCycleEnd,
+        ForeignID = "LG006",
+        TimeUTC = time.AddMinutes(5),
+      };
+      setLogs([start, end]);
+      using var restarted = new MazakSync(native, settings, mazakCfg);
+      var recovered = restarted.CalculateCellState(repository);
+      await Assert.That(recovered.StoppedBecauseRecentLogEvent).IsFalse();
+      await Assert.That(jobLog.MostRecentLogEntryForForeignID(end.ForeignID).Material).IsEmpty();
+      await Assert.That(jobLog.GetLogEntriesForForeignID(failed.ForeignID).Count).IsEqualTo(1);
+      native.Received(1).DeleteLogs(end.ForeignID);
     }
 
     [Test]
@@ -2350,6 +2428,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
       setLogs([machineStart, machineEnd]);
       var later = sync.CalculateCellState(repository);
       await Assert.That(later.PendingVisits.Single().Visit.Transfers.Single()).IsEqualTo(failed);
+      await Assert.That(later.StoppedBecauseRecentLogEvent).IsFalse();
       await Assert
         .That(jobLog.MostRecentLogEntryForForeignID(machineEnd.ForeignID).Material)
         .IsEmpty();
@@ -2378,7 +2457,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
         after,
       ]);
       var replaced = sync.CalculateCellState(repository);
-      await Assert.That(auditFailures).IsEqualTo(3);
+      await Assert.That(auditFailures).IsEqualTo(6);
       await Assert
         .That(replaced.CurrentStatus.Material.Single(m => m.Location.PalletNum == 1).MaterialID)
         .IsEqualTo(incoming);
