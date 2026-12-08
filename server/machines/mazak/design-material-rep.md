@@ -54,49 +54,47 @@ to the live schedule and reads its comment to identify the job and FMS process.
 
 ## What one load station visit reports
 
-Mazak loads and unloads the **entire set for one process on one fixture**. Suppose a pallet carries
-fixture A holding three pieces and fixture B holding two. Unloading both produces two unload-end
-records, one with quantity three and one with quantity two. If A holds A1, A2 and A3, all three
-leave in A's transfer. A controller simulation for this fixture must report the three-piece unload
-even when Insight has lost track of one serial. A visit can also unload one set and load another.
+Insight assumes a completed Mazak load station visit unloads all material that arrived on the
+pallet. Subgroups distinguish the transfers within that visit. For example, a pallet arriving with
+three pieces on fixture A and two on fixture B produces two unload-end records, with quantities
+three and two, even if a serial is unknown.
 
 Each end CSV supplies the full native part name, native process, `FixedQuantity`, pallet and
 station. The installed part-process definition supplies the fixture. For split schedules, Insight
 records the fixture subgroup as the face. Combined schedules retain the native process as the face
 for compatibility. Insight associates serials using its queue and pallet history or an integration's
-exact load/unload resolver. A missing receipt can leave the identities uncertain even when Mazak
-reported the physical transfer.
+exact load/unload resolver. When upgrading from earlier split face numbering, drain those pallets
+and let the old service process their final CSVs before switching.
 
-The reader groups related end records for a pallet visit so elapsed time can be distributed across
-the operations. Mazak publishes the face CSVs together at visit completion, but the files do not
-necessarily become visible at the same instant. By default, a trailing group waits for a later
-event. Mazak prioritizes clearing the load station, so when the cart is idle a move-start event
-usually follows within a few seconds, even if the pallet is headed to a holding stand. When the cart
-is busy, its next dropoff event can close the group even if it involves another pallet. A backend
-with knowledge of the controller's batch publication timing can configure a quiet interval to
-establish that a visit is complete without waiting for a subsequent controller event.
+CSV progress assumes one controller event per file and unique filenames in publication order. Mazak
+publishes the face CSVs together at visit completion, but the files do not necessarily become
+visible at the same instant. By default, a trailing group waits for a later event. Mazak prioritizes
+clearing the load station, so when the cart is idle a move-start event usually follows within a few
+seconds, even if the pallet is headed to a holding stand. When the cart is busy, its next dropoff
+event can close the group even if it involves another pallet. A backend with knowledge of the
+controller's batch publication timing can configure a quiet interval to establish that a visit is
+complete without waiting for a subsequent controller event.
 
 When Mazak confirms a load's route and quantity but the source identities are unknown, Insight can
 still track the physical pieces through subsequent manufacturing operations. These unidentified
-pieces require quarantine and must not receive production credit. The integration owns their
-physical routing, including preserving the quarantine disposition through intermediate baskets.
-Mazak's native counters and Insight's manufacturing history still reflect the physical work
-performed.
+pieces require quarantine. The integration owns their physical routing, including through
+intermediate baskets. `GetJobProductionSummary` excludes their IDs from production credit for their
+lifetime. Mazak's `ActiveJob.Completed` can include controller counts, and Completed Parts counts
+logged unloads with material IDs, including unidentified pieces.
 
 ## FMS Insight owns forward progress
 
 Mazak reports what physically happened. The resolver adds evidence about identities and transfers,
-and Insight decides what to record and continues ingesting later CSVs. Production accounting gives
-credit only to established material identities.
+and Insight decides what to record and continues ingesting later CSVs.
 
-Where material identities are established by an external system, ordinary material selection may
-assign the wrong pieces. When Insight cannot safely account for a transfer, it records a discrepancy
-rather than guessing identities, consuming unrelated queued material, or preventing further log
-ingestion. Losing track of one visit must not prevent tracking from being reestablished on a
-subsequent visit.
+When Insight cannot safely account for a transfer, it records a discrepancy and continues ingestion.
+A later verified visit can reestablish tracking. An unknown-face discrepancy alarms while an
+observed or requested subgroup is unresolved. The audit record survives an empty pallet.
 
 If the repository cannot record a visit or its discrepancy, Insight stops that reconciliation pass.
-The next poll retries from the committed CSV watermark, including after an Insight restart.
+The next poll retries from the committed CSV watermark, including after an Insight restart. Legacy
+material selection can commit preparatory assignments or serial allocation before the visit is
+recorded.
 
 ## Schedule quantity and rework
 

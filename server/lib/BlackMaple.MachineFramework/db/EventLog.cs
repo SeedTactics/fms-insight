@@ -1914,6 +1914,8 @@ namespace BlackMaple.MachineFramework
     {
       if (palletBasketCompletion is null)
         return;
+      ArgumentNullException.ThrowIfNull(palletBasketCompletion.Transfers);
+      ArgumentNullException.ThrowIfNull(palletBasketCompletion.CycleBoundaries);
       if (
         palletBasketCompletion.Transfers.Count == 0
         && palletBasketCompletion.CycleBoundaries.Count == 0
@@ -1935,6 +1937,8 @@ namespace BlackMaple.MachineFramework
       )>();
       foreach (var transfer in palletBasketCompletion.Transfers)
       {
+        ArgumentNullException.ThrowIfNull(transfer);
+        ArgumentNullException.ThrowIfNull(transfer.Material);
         ValidateBasketId(transfer.BasketId);
         if (transfer.Material.Count == 0)
           throw new ArgumentException(
@@ -1951,6 +1955,7 @@ namespace BlackMaple.MachineFramework
             : transferredFromBasketWithProcess;
         foreach (var material in transfer.Material)
         {
+          ArgumentNullException.ThrowIfNull(material);
           if (!target.Add(material.MaterialID))
             throw new ArgumentException(
               $"Material {material.MaterialID} is repeated in basket transfers.",
@@ -1964,7 +1969,14 @@ namespace BlackMaple.MachineFramework
       var ends = new HashSet<int>();
       foreach (var boundary in palletBasketCompletion.CycleBoundaries)
       {
+        ArgumentNullException.ThrowIfNull(boundary);
+        ArgumentNullException.ThrowIfNull(boundary.Material);
         ValidateBasketId(boundary.BasketId);
+        if (boundary.Material.Any(material => material is null))
+          throw new ArgumentException(
+            "Basket cycle material must contain valid material entries.",
+            nameof(palletBasketCompletion)
+          );
         if (
           boundary.Material.Select(material => material.MaterialID).Distinct().Count()
           != boundary.Material.Count

@@ -87,6 +87,7 @@ namespace MazakMachineInterface
 
   public sealed record MazakResolvedUnload
   {
+    // An exact resolver supplies quarantine routing, including through intermediate baskets.
     public required ImmutableDictionary<
       long,
       UnloadDestination?
@@ -214,6 +215,7 @@ namespace MazakMachineInterface
     // Missing, invalid, or unsuccessful resolutions use ordinary translation where the station
     // and route allow it. Later split loads without an input queue require resolution.
     // Visits that cannot be accounted for are recorded as discrepancies and ingestion continues.
+    // Convert failures reading the integration's own evidence store to UnableToResolve.
     public Func<
       IRepository,
       MazakLoadUnloadContext,

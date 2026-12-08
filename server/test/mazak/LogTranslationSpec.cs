@@ -3100,6 +3100,68 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
     }
 
     [Test]
+    [Arguments("null-transfers", Categories = ["null-transfers"])]
+    [Arguments("null-transfer", Categories = ["null-transfer"])]
+    [Arguments("null-transfer-material", Categories = ["null-transfer-material"])]
+    [Arguments("null-transfer-piece", Categories = ["null-transfer-piece"])]
+    [Arguments("null-boundaries", Categories = ["null-boundaries"])]
+    [Arguments("null-boundary", Categories = ["null-boundary"])]
+    [Arguments("null-boundary-material", Categories = ["null-boundary-material"])]
+    [Arguments("null-boundary-piece", Categories = ["null-boundary-piece"])]
+    public async Task MalformedBasketCompletionRecordsDiscrepancyAndContinues(string malformed)
+    {
+      AddTestJob("owned-job", "owned-part", [Process()]);
+      var material = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      InitializeBasket(OccupiedBasket(material));
+      var handoff = BasketHandoff(material, ontoBasket: false);
+      var transfer = handoff.Transfers.Single();
+      var boundary = new BasketCycleBoundary.End { BasketId = 4, Material = transfer.Material };
+      var invalid = malformed switch
+      {
+        "null-transfers" => handoff with { Transfers = null },
+        "null-transfer" => handoff with { Transfers = [null] },
+        "null-transfer-material" => handoff with
+        {
+          Transfers = [transfer with { Material = null }],
+        },
+        "null-transfer-piece" => handoff with { Transfers = [transfer with { Material = [null] }] },
+        "null-boundaries" => handoff with { CycleBoundaries = null },
+        "null-boundary" => handoff with { CycleBoundaries = [null] },
+        "null-boundary-material" => handoff with
+        {
+          CycleBoundaries = [boundary with { Material = null }],
+        },
+        "null-boundary-piece" => handoff with
+        {
+          CycleBoundaries = [boundary with { Material = [null] }],
+        },
+        _ => throw new ArgumentOutOfRangeException(nameof(malformed)),
+      };
+      var time = DateTime.UtcNow.AddHours(-1);
+      var load = LoadEndEvent(time, "owned-part") with { ForeignID = "LG002" };
+      var later = FollowingEvent(time, pallet: 2);
+      mazakCfg = mazakCfg with
+      {
+        ExactLoadUnloadStations = [1],
+        ResolveLoadUnloadTransaction = (_, _) =>
+          ExactLoad(load.ForeignID, material) with
+          {
+            BasketCompletion = invalid,
+          },
+      };
+
+      TranslateChunk(load, later);
+
+      await Assert.That(RecordedDiscrepancy(load.ForeignID).Transfers.Single()).IsEqualTo(load);
+      await Assert.That(jobLog.MaxForeignIDInRange("LG", "LH")).IsEqualTo(later.ForeignID);
+      await Assert.That(jobLog.GetMaterialDetails(material).Paths).IsNull();
+      await Assert.That(jobLog.GetMaterialDetails(material + 1)).IsNull();
+      await Assert
+        .That(jobLog.GetBasketContents(4).Slots.Values.Single().Material.Single().MaterialID)
+        .IsEqualTo(material);
+    }
+
+    [Test]
     public async Task StockerArrivalReusesMachiningIdentityWithoutLoadHistory()
     {
       AddTestJob("owned-job", "owned-part", [Process(), Process()]);
