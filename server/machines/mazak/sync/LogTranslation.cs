@@ -490,6 +490,8 @@ namespace MazakMachineInterface
     {
       previousCounter = null;
       awaitingReceipt = false;
+      if (requiresResolution && es[0].Pallet <= 0)
+        return "An exact load or unload requires a valid native pallet number.";
       int pallet = mazakConfig.TranslatePalletNumber(es[0].Pallet);
       var current =
         pallet > 0 ? repo.CurrentPalletLog(pallet, includeLastPalletCycleEvt: true) : [];

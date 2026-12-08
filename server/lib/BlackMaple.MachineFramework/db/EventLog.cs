@@ -707,8 +707,6 @@ namespace BlackMaple.MachineFramework
       }
     }
 
-    // Pallets and baskets share the Pallet column. Event numbers 116-128 identify basket
-    // history, including retired basket events that load as GeneralMessage.
     public ImmutableList<LogEntry> GetPalletLogEntries(int pallet, LogType type, string result)
     {
       using var trans = _connection.BeginTransaction();
@@ -741,7 +739,9 @@ namespace BlackMaple.MachineFramework
       return (long)cmd.ExecuteScalar() != 0;
     }
 
-    // Loads the current pallet cycle, which is all events from the last Result = "PalletCycle"
+    // Pallets and baskets share the Pallet column. Event numbers 116-128 identify basket
+    // history, including retired basket events that load as GeneralMessage.
+    // Loads the current pallet cycle, which is all events from the last Result = "PalletCycle".
     public List<LogEntry> CurrentPalletLog(int pallet, bool includeLastPalletCycleEvt = false)
     {
       using (var trans = _connection.BeginTransaction())

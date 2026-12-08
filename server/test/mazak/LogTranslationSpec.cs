@@ -1934,6 +1934,30 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
     }
 
     [Test]
+    public async Task ExactTransferWithMissingNativePalletLeavesQueuedMaterialAndContinues()
+    {
+      AddTestJob("owned-job", "owned-part", [Process(inputQueue: "thequeue")]);
+      var queued = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      jobLog.RecordAddMaterialToQueue(queued, 0, "thequeue", -1, null, "Test");
+      var time = DateTime.UtcNow.AddHours(-1);
+      var load = LoadEndEvent(time, "owned-part") with { ForeignID = "LG002", Pallet = -1 };
+      var later = FollowingEvent(time);
+      mazakCfg = mazakCfg with
+      {
+        StartingPalletNumber = 100,
+        ExactLoadUnloadStations = [1],
+        ResolveLoadUnloadTransaction = (_, _) => ExactLoad(load.ForeignID, queued),
+      };
+
+      var result = TranslateChunk(load, later);
+
+      await Assert.That(jobLog.IsMaterialInQueue(queued)).IsTrue();
+      await Assert.That(jobLog.CurrentPalletLog(98)).IsEmpty();
+      await Assert.That(result.UnaccountedVisits.Single().Pallet).IsEqualTo(0);
+      await Assert.That(raisedByEvent).IsEquivalentTo([later]);
+    }
+
+    [Test]
     public async Task UnaccountedFaceKeepsLaterMachiningAndUnloadsUnidentified()
     {
       AddTestJob("owned-job", "owned-part", [Process(inputQueue: "thequeue")]);
