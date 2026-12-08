@@ -880,13 +880,18 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
     }
 
     [Test]
-    public void CreatesSplitPartsForBasketConfiguredJob()
+    [Arguments(null, 1)]
+    [Arguments("test-fixture", null)]
+    [Arguments("test-fixture", 0)]
+    [Arguments("test-fixture", 1)]
+    public void CreatesSplitPartsForBasketConfiguredJob(string fixture, int? subgroup)
     {
       var baseJob = CreateBasicStopsWithProg(
         uniq: "Job1",
         part: "Part1",
         numProc: 2,
-        pals: new[] { new[] { 4 }, new[] { 10 } }
+        pals: new[] { new[] { 4 }, new[] { 10 } },
+        fixtures: [("test-fixture", 1), ("test-fixture", 1)]
       );
       var job1 = baseJob with
       {
@@ -901,6 +906,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
           {
             BasketLoadStations = [13],
             BasketUnloadStations = [14],
+            Paths = [baseJob.Processes[1].Paths[0] with { Fixture = fixture, Face = subgroup }],
           },
         ],
       };
@@ -919,6 +925,13 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
         lookupProgram: (p, r) => throw new Exception("Unexpected program lookup"),
         errors: log
       );
+      if (fixture is null || subgroup is not > 0)
+      {
+        log.ShouldContain(
+          "Job Job1 uses split Mazak schedules and must specify a fixture and positive subgroup for each process. Missing fixture or subgroup on processes 2."
+        );
+        return;
+      }
       log.ShouldBeEmpty();
 
       var trans = pMap.CreatePartPalletDatabaseRows(defaultMazakCfg);
@@ -959,7 +972,8 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
         uniq: "Job1",
         part: "Part1",
         numProc: 2,
-        pals: new[] { new[] { 4 }, new[] { 10 } }
+        pals: new[] { new[] { 4 }, new[] { 10 } },
+        fixtures: [("test-fixture", 1), ("test-fixture", 1)]
       );
       var job1 = baseJob with
       {
@@ -1000,9 +1014,9 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
 
       var trans = pMap.CreatePartPalletDatabaseRows(defaultMazakCfg);
 
-      CheckPartProcessFromJob(trans, "Part1:3:1:1", 1, "F:3:1:1");
+      CheckPartProcessFromJob(trans, "Part1:3:1:1", 1, "F:3:1:test-fixture:1");
       CheckPart(trans, "Part1:3:1:1", "Job1-1-1-InsightS");
-      CheckPartProcessFromJob(trans, "Part1:3:2:2", 1, "F:3:2:1");
+      CheckPartProcessFromJob(trans, "Part1:3:2:2", 1, "F:3:2:test-fixture:1");
       CheckPart(trans, "Part1:3:2:2", "Job1-2-1-InsightS");
     }
 
@@ -1013,7 +1027,8 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
         uniq: "SplitJob",
         part: "SplitPart",
         numProc: 2,
-        pals: new[] { new[] { 4 }, new[] { 10 } }
+        pals: new[] { new[] { 4 }, new[] { 10 } },
+        fixtures: [("test-fixture", 1), ("test-fixture", 1)]
       );
       var splitJob = splitBase with
       {

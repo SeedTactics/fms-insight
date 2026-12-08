@@ -1,4 +1,3 @@
-using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
@@ -29,50 +28,27 @@ public static class MazakMaterialHistory
     IReadOnlyList<RepositoryLogEntry> history
   )
   {
-    var visits = UnaccountedVisits(history).ToImmutableList();
-    if (visits.IsEmpty)
+    var cutoffs = UnaccountedVisits(history)
+      .SelectMany(pair => pair.Visit.AffectedFaces.Select(face => (Face: face, pair.Counter)))
+      .GroupBy(pair => pair.Face)
+      .ToImmutableDictionary(group => group.Key, group => group.Max(x => x.Counter));
+    if (cutoffs.IsEmpty)
       return history;
-    var cutoffs = FaceCutoffs(visits);
-    var legacyCutoffs = FaceCutoffs(visits.Where(p => p.Visit.AffectedFaces is null));
-    var palletCutoff = cutoffs.GetValueOrDefault(0, -1);
 
-    // Older split-schedule machining records could use the job process as the face.
-    // Keep the identity-based cutoff for discrepancies recorded under that convention.
-    var legacyMaterialCutoffs = legacyCutoffs.IsEmpty
-      ? ImmutableDictionary<long, long>.Empty
-      : history
-        .SelectMany(entry =>
-          entry
-            .Material.Select(m =>
-              (m.MaterialID, Cutoff: legacyCutoffs.GetValueOrDefault(m.Face, -1))
-            )
-            .Where(m => m.Cutoff >= entry.Counter)
-        )
-        .GroupBy(m => m.MaterialID)
-        .ToImmutableDictionary(group => group.Key, group => group.Max(m => m.Cutoff));
+    var palletCutoff = cutoffs.GetValueOrDefault(0, -1);
     return history
       .Select(entry =>
         entry with
         {
           Material = entry
             .Material.Where(m =>
-              palletCutoff < entry.Counter
-              && cutoffs.GetValueOrDefault(m.Face, -1) < entry.Counter
-              && legacyMaterialCutoffs.GetValueOrDefault(m.MaterialID, -1) < entry.Counter
+              palletCutoff < entry.Counter && cutoffs.GetValueOrDefault(m.Face, -1) < entry.Counter
             )
             .ToImmutableList(),
         }
       )
       .ToImmutableList();
   }
-
-  private static ImmutableDictionary<int, long> FaceCutoffs(
-    IEnumerable<(long Counter, MazakUnaccountedVisit Visit)> visits
-  ) =>
-    visits
-      .SelectMany(pair => pair.Visit.PalletFaces().Select(face => (Face: face, pair.Counter)))
-      .GroupBy(pair => pair.Face)
-      .ToImmutableDictionary(group => group.Key, group => group.Max(x => x.Counter));
 
   internal static ImmutableDictionary<int, MazakUnaccountedVisit> UnaccountedFaces(
     IRepository repository,
@@ -89,12 +65,11 @@ public static class MazakMaterialHistory
     // boundaries and clears each face only after a later load was recorded there.
     return UnaccountedVisits(discrepancies)
       .SelectMany(pair =>
-        pair.Visit.PalletFaces()
-          .SelectMany(affected =>
-            (affected > 0 ? Enumerable.Repeat(affected, 1) : observedFaces).Select(face =>
-              (Face: face, pair.Counter, pair.Visit)
-            )
+        pair.Visit.AffectedFaces.SelectMany(affected =>
+          (affected > 0 ? Enumerable.Repeat(affected, 1) : observedFaces).Select(face =>
+            (Face: face, pair.Counter, pair.Visit)
           )
+        )
       )
       .GroupBy(face => face.Face)
       .Select(group => group.MaxBy(face => face.Counter))

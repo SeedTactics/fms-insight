@@ -211,9 +211,9 @@ namespace MazakMachineInterface
     // Invoked once for a complete L/U chunk, before ordinary material selection can write anything.
     // The callback must only read the repository and supply a resolution; it must not write FMS or
     // close external occurrences. The translator commits; external reconciliation can observe it.
-    // In the default policy, missing, invalid, or unsuccessful resolutions retain ordinary
-    // translation. Failed exact-only or explicitly unidentified visits are recorded as
-    // discrepancies and the translator continues with later events.
+    // Missing, invalid, or unsuccessful resolutions use ordinary translation where the station
+    // and route allow it. Later split loads without an input queue require resolution.
+    // Visits that cannot be accounted for are recorded as discrepancies and ingestion continues.
     public Func<
       IRepository,
       MazakLoadUnloadContext,

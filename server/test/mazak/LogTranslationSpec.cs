@@ -2139,6 +2139,57 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task LaterSplitLoadWithoutAnInputQueueNeedsVerifiedIdentity(bool resolved)
+    {
+      AddTestJob("split-job", "split-part", [Process(), Process()]);
+      AddTestPart("split-job", "split-part", numProc: 1);
+      var schedules = (List<MazakScheduleRow>)mazakData.Schedules;
+      schedules[0] = schedules[0] with { Comment = "split-job-1-1-InsightS" };
+      schedules[1] = schedules[1] with { Comment = "split-job-2-1-InsightS" };
+      AddTestPartPrograms(schedules[0].Id, true, ["100"]);
+      AddTestPartPrograms(schedules[1].Id, true, ["200"]);
+      foreach (var part in mazakData.Parts)
+      {
+        var subgroup = part.PartName == schedules[0].PartName ? 3 : 4;
+        part.Processes[0] = part.Processes[0] with { Fixture = $"F:1:1:{subgroup}" };
+      }
+
+      var time = DateTime.UtcNow.AddHours(-1);
+      var first = LoadEndEvent(time, "split-part", station: 2) with { ForeignID = "LG001" };
+      mazakCfg = mazakCfg with { ExactLoadUnloadStations = [2] };
+      TranslateChunk(first, FollowingEvent(time) with { ForeignID = "LG002" });
+      await Assert.That(RecordedDiscrepancy("LG001").AffectedFaces).IsEquivalentTo([3]);
+
+      var material = jobLog.AllocateMaterialID("split-job", "split-part", 2);
+      if (resolved)
+        mazakCfg = mazakCfg with
+        {
+          ResolveLoadUnloadTransaction = (_, _) => ExactLoad("LG003", material),
+        };
+
+      var later = LoadEndEvent(time.AddMinutes(2), "split-part") with
+      {
+        FullPartName = schedules[1].PartName,
+        ForeignID = "LG003",
+      };
+      TranslateChunk(later, FollowingEvent(later.TimeUTC) with { ForeignID = "LG004" });
+      if (resolved)
+      {
+        var loaded = LogForForeignID("LG003").Single().Material.Single();
+        await Assert.That(loaded.MaterialID).IsEqualTo(material);
+        await Assert.That(loaded.Face).IsEqualTo(4);
+      }
+      else
+      {
+        await Assert.That(RecordedDiscrepancy("LG003").AffectedFaces).IsEquivalentTo([4]);
+      }
+      await Assert.That(jobLog.GetMaterialDetails(material + 1)).IsNull();
+      await Assert.That(jobLog.MaxForeignIDInRange("LG", "LH")).IsEqualTo("LG004");
+    }
+
+    [Test]
     public async Task UnaccountedFaceKeepsLaterMachiningAndUnloadsUnidentified()
     {
       AddTestJob("owned-job", "owned-part", [Process(inputQueue: "thequeue")]);
@@ -3186,7 +3237,15 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
       var process = new ProcessInfo
       {
         BasketUnloadStations = basket ? [12] : null,
-        Paths = [JobLogTest.EmptyPath with { OutputQueue = "thequeue" }],
+        Paths =
+        [
+          JobLogTest.EmptyPath with
+          {
+            OutputQueue = "thequeue",
+            Fixture = "test-fixture",
+            Face = 1,
+          },
+        ],
       };
       AddTestJob(
         "owned-job",
@@ -3201,6 +3260,15 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
             .ToList(),
         };
       var time = DateTime.UtcNow.AddHours(-1);
+      var originalConfig = mazakCfg;
+      if (split)
+      {
+        var loaded = jobLog.AllocateMaterialID("owned-job", "owned-part", 3);
+        mazakCfg = mazakCfg with
+        {
+          ResolveLoadUnloadTransaction = (_, _) => ExactLoad("LG000", loaded),
+        };
+      }
       TranslateChunk(
         LoadEndEvent(time, "owned-part") with
         {
@@ -3208,6 +3276,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
         },
         FollowingEvent(time)
       );
+      mazakCfg = originalConfig;
       var id = CurrentPalletLog(1)
         .Single(e => e.Result == "LOAD" && !e.StartOfCycle)
         .Material.Single()
@@ -4753,6 +4822,8 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
             Paths = ImmutableList.Create(
               JobLogTest.EmptyPath with
               {
+                Fixture = "test-fixture",
+                Face = 1,
                 InputQueue = "thequeue",
                 ExpectedLoadTime = TimeSpan.FromMinutes(7),
               }
@@ -4893,6 +4964,8 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
             Paths = ImmutableList.Create(
               JobLogTest.EmptyPath with
               {
+                Fixture = "test-fixture",
+                Face = 1,
                 InputQueue = "thequeue",
                 OutputQueue = "proc2out",
               }
@@ -5048,7 +5121,14 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
           },
           new ProcessInfo()
           {
-            Paths = ImmutableList.Create(JobLogTest.EmptyPath with { InputQueue = "thequeue" }),
+            Paths = ImmutableList.Create(
+              JobLogTest.EmptyPath with
+              {
+                Fixture = "test-fixture",
+                Face = 1,
+                InputQueue = "thequeue",
+              }
+            ),
           }
         ),
       };

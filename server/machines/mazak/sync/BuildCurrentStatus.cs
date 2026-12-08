@@ -360,9 +360,8 @@ namespace MazakMachineInterface
 
             // For split schedules, the Mazak PartProcessNumber is always 1, but the FMS
             // job process may be 2+ for later split processes.
-            var palFmsProc = splitFmsProcBySchID.TryGetValue(palSub.ScheduleID, out var splitFP)
-              ? splitFP
-              : palSub.PartProcessNumber;
+            var split = splitFmsProcBySchID.TryGetValue(palSub.ScheduleID, out var splitFP);
+            var palFmsProc = split ? splitFP : palSub.PartProcessNumber;
 
             var matIDs = new Queue<long>(
               face == 0 || MazakMaterialHistory.IncludesFace(palletUnresolvedFaces, face)
@@ -374,7 +373,7 @@ namespace MazakMachineInterface
                   palFmsProc,
                   jobDB,
                   removals,
-                  splitFmsProcBySchID.ContainsKey(palSub.ScheduleID) ? face : null
+                  split ? face : null
                 )
             );
 
@@ -391,12 +390,15 @@ namespace MazakMachineInterface
               //check for unloading or transfer
               // The pallet substatus reports Mazak face/process 1 for every split schedule. For
               // split transfers beyond proc-1, recover the pre-load FMS process from the schedule.
-              var loadNext = CheckLoadOfNextProcess(
-                currentLoads,
-                job.UniqueStr,
-                currentProcessBeforeLoad,
-                palLoc
-              );
+              var loadNext =
+                split && palFmsProc == 1
+                  ? null
+                  : CheckLoadOfNextProcess(
+                    currentLoads,
+                    job.UniqueStr,
+                    currentProcessBeforeLoad,
+                    palLoc
+                  );
               var unload = CheckUnload(currentLoads, job.UniqueStr, palFmsProc, palLoc);
 
               var action = new InProcessMaterialAction()
@@ -1335,9 +1337,9 @@ namespace MazakMachineInterface
           );
           return qs.Select(m => m.MaterialID).ToList();
         }
-        else if (proc == 1)
+        else if (proc == 1 || face.HasValue)
         {
-          // create new material
+          // A split load without a queue needs handoff evidence from the resolver.
           return Enumerable.Empty<long>();
         }
         else

@@ -84,9 +84,10 @@ namespace MazakMachineInterface
         job is not null
         && comment.FmsProcess > 0
         && comment.FmsProcess <= job.Processes.Count
-        && job.Processes[comment.FmsProcess - 1].Paths.FirstOrDefault() is { } path
+        && job.Processes[comment.FmsProcess - 1].Paths.FirstOrDefault() is { Face: > 0 } path
+        && !string.IsNullOrWhiteSpace(path.Fixture)
       )
-        return path.Face is > 0 ? path.Face.Value : nativeProcess;
+        return path.Face.Value;
       return 0;
     }
 
@@ -1034,6 +1035,20 @@ namespace MazakMachineInterface
 
       if (IsSplitScheduleJob(part))
       {
+        var missingFixtureProcesses = Enumerable
+          .Range(1, part.Processes.Count)
+          .Where(proc =>
+            part.Processes[proc - 1]
+              .Paths.Any(path => string.IsNullOrWhiteSpace(path.Fixture) || path.Face is not > 0)
+          )
+          .ToList();
+        if (missingFixtureProcesses.Count > 0)
+        {
+          errs.Add(
+            $"Job {part.UniqueStr} uses split Mazak schedules and must specify a fixture and positive subgroup for each process. Missing fixture or subgroup on processes {string.Join(", ", missingFixtureProcesses)}."
+          );
+        }
+
         var multiPathProcesses = Enumerable
           .Range(1, part.Processes.Count)
           .Where(proc => part.Processes[proc - 1].Paths.Count > 1)

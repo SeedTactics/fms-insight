@@ -251,22 +251,21 @@ namespace MazakMachineInterface
 
     private int PalletFace(LogEntry entry) => PalletFace(entry, out _);
 
-    private int PalletFace(LogEntry entry, out bool split) =>
-      PalletFace(mazakData, entry, GetJob, out split);
+    private int PalletFace(LogEntry entry, out MazakPart.MazakCommentInfo comment) =>
+      PalletFace(mazakData, entry, GetJob, out comment);
 
     private static int PalletFace(
       MazakAllData data,
       LogEntry entry,
       Func<string, Job> job,
-      out bool split
+      out MazakPart.MazakCommentInfo comment
     )
     {
       var schedule = data.Schedules.FirstOrDefault(s =>
         s.PartName == entry.FullPartName && !string.IsNullOrEmpty(s.Comment)
       );
       var part = data.Parts?.FirstOrDefault(p => p.PartName == entry.FullPartName);
-      var comment = MazakPart.ParseCommentInfo(schedule?.Comment ?? part?.Comment);
-      split = comment.IsSplit;
+      comment = MazakPart.ParseCommentInfo(schedule?.Comment ?? part?.Comment);
       return MazakPart.PalletFace(
         comment,
         entry.Process,
@@ -411,14 +410,26 @@ namespace MazakMachineInterface
       int pallet = mazakConfig.TranslatePalletNumber(es[0].Pallet);
       int loadStation = mazakConfig.TranslateLoadStationNumber(es[0].StationNumber);
       var cycle = ReadPalletHistory(pallet);
-      var faces = es.SelectMany(e =>
+      var faces = ImmutableHashSet.CreateBuilder<int>();
+      foreach (var e in es)
+      {
+        faces.Add(PalletFace(e, out var comment));
+        if (e.Code != LogCode.LoadEnd)
+          continue;
+
+        if (comment.IsSplit && comment.FmsProcess > 1)
         {
-          var face = PalletFace(e, out var split);
-          return !split && e.Code == LogCode.LoadEnd && e.Process > 1
-            ? new[] { face, e.Process - 1 }
-            : [face];
-        })
-        .ToImmutableHashSet();
+          // Each split schedule runs a separate visit. Without a queue, only the resolver
+          // knows which pieces the handoff delivered to this later process.
+          var process = GetJob(comment.Unique)
+            ?.Processes.ElementAtOrDefault(comment.FmsProcess - 1);
+          requiresResolution |= string.IsNullOrEmpty(process?.Paths.FirstOrDefault()?.InputQueue);
+        }
+        else if (!comment.IsSplit && e.Process > 1)
+        {
+          faces.Add(e.Process - 1);
+        }
+      }
       var unknownFaces = MazakMaterialHistory.UnaccountedFaces(repo, pallet, faces);
       // Ordinary selection could turn a discrepancy into a guessed manufacturing receipt.
       requiresResolution |= faces.Contains(0) || unknownFaces.Keys.Any(faces.Contains);
@@ -1188,7 +1199,7 @@ namespace MazakMachineInterface
     )
     {
       var pallet = mazakConfig.TranslatePalletNumber(e.Pallet);
-      var face = PalletFace(e, out var split);
+      var face = PalletFace(e, out var comment);
       var unknownFaces = MazakMaterialHistory.UnaccountedFaces(repo, pallet, [face]);
       if (face == 0 || unknownFaces.ContainsKey(face))
         return [];
@@ -1199,7 +1210,7 @@ namespace MazakMachineInterface
         proc: jobProc,
         isUnloadEnd: e.Code == LogCode.UnloadEnd,
         oldEvents: oldEvents,
-        face: split ? face : null
+        face: comment.IsSplit ? face : null
       );
 
       if (GetJob(unique) == null)
@@ -1307,7 +1318,7 @@ namespace MazakMachineInterface
             {
               MaterialID = mat.MaterialID,
               Process = proc,
-              Face = proc,
+              Face = mat.Face,
             };
           }
         }
@@ -1634,7 +1645,7 @@ namespace MazakMachineInterface
           if (scheduleComment.IsSplit)
           {
             jobProc = scheduleComment.FmsProcess;
-            var jobForCount = repo.LoadJob(scheduleComment.Unique);
+            var jobForCount = GetJob(scheduleComment.Unique);
             if (jobForCount == null)
             {
               Log.Warning(

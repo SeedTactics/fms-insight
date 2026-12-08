@@ -44,10 +44,12 @@ its pieces ready in the Material field of the next process. This suits work whos
 begin immediately.
 
 In **split schedules**, each FMS process gets its own native part and schedule at download. For
-example, FMS process 2 runs as **Mazak process 1** on its own schedule. Each row starts with zero
-ready material. An integration can follow the pieces through a queue or basket and set Material when
-they become available to the owning cell. For a live schedule, the translator matches the CSV's full
-native part name to the schedule and reads its comment to identify the job and FMS process.
+example, FMS process 2 runs as **Mazak process 1** on its own schedule. Each process requires an
+explicit fixture and positive subgroup in the job. Each row starts with zero ready material. An
+integration can follow the pieces through a queue or basket and set Material when they become
+available to the owning cell. Without an input queue, a later split process needs a resolver to
+identify the pieces delivered by the handoff. The translator matches the CSV's full native part name
+to the live schedule and reads its comment to identify the job and FMS process.
 [Schedule construction](sync/BuildMazakSchedules.cs) · [Log translation](sync/LogTranslation.cs)
 
 ## What one load station visit reports
