@@ -47,19 +47,18 @@ namespace MazakMachineInterface
 
     private static FileStream WaitToOpenFile(string file)
     {
-      int cnt = 0;
-      while (cnt < 20)
+      for (int attempt = 1; ; attempt++)
       {
         try
         {
           return File.Open(file, FileMode.Open, FileAccess.Read, FileShare.None);
         }
-        catch (UnauthorizedAccessException ex)
+        catch (UnauthorizedAccessException ex) when (attempt < 20)
         {
           // do nothing
           Serilog.Log.Debug(ex, "Error opening {file}", file);
         }
-        catch (IOException ex)
+        catch (IOException ex) when (attempt < 20)
         {
           // do nothing
           Serilog.Log.Debug(ex, "Error opening {file}", file);
@@ -67,7 +66,6 @@ namespace MazakMachineInterface
         Serilog.Log.Debug("Could not open file {file}, sleeping for 2 seconds", file);
         System.Threading.Thread.Sleep(TimeSpan.FromSeconds(2));
       }
-      throw new Exception("Unable to open file " + file);
     }
 
     public static List<LogEntry> LoadLog(string lastForeignID, string path)
