@@ -52,13 +52,12 @@ identify the pieces delivered by the handoff. The translator matches the CSV's f
 to the live schedule and reads its comment to identify the job and FMS process.
 [Schedule construction](sync/BuildMazakSchedules.cs) · [Log translation](sync/LogTranslation.cs)
 
-## What one load station visit reports
+## Material tracking model
 
-Insight treats a completed load station visit as the boundary between pallet assignments. It assumes
-the visit unloads all material that arrived on the pallet and that any loads establish the next
-assignment. This lets Insight reconstruct the assignment from the current pallet cycle. A pallet
-arriving with three pieces on fixture A and two on fixture B produces two unload-end records, with
-quantities three and two, even if a serial is unknown.
+A completed load station visit sets the boundary between pallet cycles. Insight assumes every piece
+that arrived on the pallet participates in an unload, including pieces transferred directly to
+another process. The loads establish the next cycle's assignments. Subgroups distinguish positions
+within that shared cycle, so Insight can reconstruct the whole pallet from its current cycle.
 
 The face identifies the same physical subgroup in load, machining and unload records. Split
 schedules use the installed fixture subgroup. Combined schedules keep the native process as the face
@@ -66,9 +65,10 @@ for compatibility. When both schedule types share a pallet, their face numbers m
 subgroups. When upgrading from earlier split face numbering, drain those pallets and let the old
 service process their final CSVs before switching.
 
-Committing a controller event lets Insight acknowledge its CSV and any earlier files. This requires
-one event per file and unique filenames published in order. Mazak publishes the face CSVs at visit
-completion, and individual files can become visible at slightly different times.
+The filename is the unit of ingestion progress. Once Insight records a file's event, it can
+acknowledge that file and all earlier filenames. This assumes one event per file and publication in
+filename order. Mazak publishes the face CSVs at visit completion, and individual files can become
+visible at slightly different times.
 
 By default, a later event closes the trailing visit. Mazak prioritizes clearing the load station, so
 an idle cart usually starts moving the pallet within a few seconds. When the cart is busy, its next
@@ -76,12 +76,17 @@ dropoff can close the visit even if it involves another pallet. The optional qui
 completed batch settle during idle time. Choose it to cover the delays observed in batch publication
 at that station.
 
-Physical activity and credited job production are separate measurements. Insight can track pieces
-under unidentified IDs when Mazak confirms the route and quantity. Those pieces consume machine time
+Physical activity and credited job production are separate measurements. When Mazak confirms the
+route and quantity, Insight can track the pieces under unidentified IDs. They consume machine time
 and require quarantine. The integration owns that routing, including through intermediate baskets.
-`GetJobProductionSummary` excludes unidentified IDs from credited production for their lifetime.
-Mazak's `ActiveJob.Completed` can include controller counts, and Completed Parts counts logged
-unloads with material IDs, including unidentified pieces.
+
+| Measurement                    | What it represents                                                                     |
+| ------------------------------ | -------------------------------------------------------------------------------------- |
+| Native Mazak completion counts | Controller schedule execution. Mazak's `ActiveJob.Completed` can include these counts. |
+| Completed Parts                | Logged unload activity for pieces with material IDs, including unidentified pieces.    |
+| `GetJobProductionSummary`      | Credited job production. Unidentified IDs are excluded for their lifetime.             |
+
+Integrations can compare `GetJobProductionSummary` with planned demand to determine remaining work.
 
 ## FMS Insight owns forward progress
 
@@ -91,16 +96,18 @@ selection can consume unrelated queued material and attach machining history to 
 Waiting for integration support can interrupt production. Insight records a discrepancy when it
 cannot safely account for a visit and continues ingesting later CSVs.
 
-A discrepancy ends trust in earlier assignments on the affected subgroups. A later verified load can
-reestablish tracking. Insight can record an unload without identities when the same visit
-establishes a verified replacement on that subgroup. Current-status alarms describe active
-uncertainty. An unknown-face discrepancy raises an alarm while an observed or requested subgroup
-remains unresolved. The audit record survives an empty pallet.
+Discrepancies are durable audit records. Current-status alarms project the uncertainty that still
+affects pallet assignments. A known-subgroup alarm stays active until a later recorded load
+establishes its assignment. An unknown-subgroup discrepancy applies to observed or requested
+subgroups. An empty pallet can therefore have no current alarm while its audit record remains.
+Insight can record an unload without identities when the same visit establishes a verified
+replacement on that subgroup.
 
-The integration reports unavailable external evidence as a resolution failure. If Insight's own
-repository cannot record the visit or its discrepancy, the next poll retries from the committed CSV
-watermark, including after a restart. Legacy material selection can commit preparatory assignments
-or serial allocation before the visit is recorded.
+The integration owns its evidence sources and reports unavailable evidence as a resolution failure
+so ingestion can continue. If Insight's own repository cannot record a visit or its discrepancy,
+Insight stops the pass and retries from the committed CSV watermark, including after restart. The
+watermark keeps committed visits from being replayed. Legacy material selection commits preparation
+separately, so a retry can leave unused IDs, serial allocations, or preparatory assignments.
 
 ## Schedule quantity and rework
 
