@@ -1965,7 +1965,9 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
     }
 
     [Test]
-    public async Task ExactTransferWithMissingNativePalletLeavesQueuedMaterialAndContinues()
+    [Arguments(false, Categories = ["ordinary"])]
+    [Arguments(true, Categories = ["exact"])]
+    public async Task TransferWithMissingNativePalletLeavesQueuedMaterialAndContinues(bool exact)
     {
       AddTestJob("owned-job", "owned-part", [Process(inputQueue: "thequeue")]);
       var queued = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
@@ -1973,18 +1975,26 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
       var time = DateTime.UtcNow.AddHours(-1);
       var load = LoadEndEvent(time, "owned-part") with { ForeignID = "LG002", Pallet = -1 };
       var later = FollowingEvent(time);
-      mazakCfg = mazakCfg with
-      {
-        StartingPalletNumber = 100,
-        ExactLoadUnloadStations = [1],
-        ResolveLoadUnloadTransaction = (_, _) => ExactLoad(load.ForeignID, queued),
-      };
+      if (exact)
+        mazakCfg = mazakCfg with
+        {
+          StartingPalletNumber = 100,
+          ExactLoadUnloadStations = [1],
+          ResolveLoadUnloadTransaction = (_, _) => ExactLoad(load.ForeignID, queued),
+        };
 
       var result = TranslateChunk(load, later);
 
       await Assert.That(jobLog.IsMaterialInQueue(queued)).IsTrue();
       await Assert.That(jobLog.CurrentPalletLog(98)).IsEmpty();
-      await Assert.That(result.UnaccountedVisits.Single().Pallet).IsEqualTo(0);
+      if (exact)
+        await Assert.That(result.UnaccountedVisits.Single().Pallet).IsEqualTo(0);
+      else
+      {
+        await Assert.That(result.UnaccountedVisits).IsEmpty();
+        await Assert.That(jobLog.GetLogEntriesForForeignID(load.ForeignID)).IsEmpty();
+      }
+      await Assert.That(jobLog.MaxForeignIDInRange("LG", "LH")).IsEqualTo(later.ForeignID);
       await Assert.That(raisedByEvent).IsEquivalentTo([later]);
     }
 

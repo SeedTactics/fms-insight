@@ -280,6 +280,10 @@ namespace MazakMachineInterface
           );
           var invalidReason =
             !HasMappedLoadStation(mazakConfig, records[0]) ? "Unmapped load station in the visit."
+            : records[0].Pallet < 0
+            || mazakConfig.TranslatePalletNumber(records[0].Pallet) < 0
+            || requiresResolution && records[0].Pallet == 0
+              ? "The visit requires a valid pallet number."
             : records.Any(entry => entry.FixedQuantity <= 0)
               ? "Every transfer in the visit requires a positive quantity."
             : null;
@@ -305,7 +309,10 @@ namespace MazakMachineInterface
               LoadStation = HasMappedLoadStation(mazakConfig, transfer)
                 ? mazakConfig.TranslateLoadStationNumber(transfer.StationNumber)
                 : transfer.StationNumber,
-              Pallet = transfer.Pallet > 0 ? mazakConfig.TranslatePalletNumber(transfer.Pallet) : 0,
+              Pallet =
+                transfer.Pallet > 0
+                  ? Math.Max(0, mazakConfig.TranslatePalletNumber(transfer.Pallet))
+                  : 0,
               Transfers = records.ToImmutableList(),
               Reason = reason,
             };
@@ -361,8 +368,6 @@ namespace MazakMachineInterface
 
     private string HandleLoadEnd(IReadOnlyList<LogEntry> es, bool requiresResolution)
     {
-      if (requiresResolution && es[0].Pallet <= 0)
-        return "An exact load or unload requires a valid native pallet number.";
       int pallet = mazakConfig.TranslatePalletNumber(es[0].Pallet);
       int loadStation = mazakConfig.TranslateLoadStationNumber(es[0].StationNumber);
       var cycle = ReadPalletHistory(pallet);
