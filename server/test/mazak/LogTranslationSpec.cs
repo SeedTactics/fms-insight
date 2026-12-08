@@ -1999,6 +1999,36 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
     }
 
     [Test]
+    public async Task WholePalletDiscrepancyReportsOnlyPhysicalFacesToResolver()
+    {
+      AddTestJob("owned-job", "owned-part", [Process()]);
+      var material = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      var time = DateTime.UtcNow.AddHours(-1);
+      mazakCfg = mazakCfg with { ExactLoadUnloadStations = [1] };
+      var unknown = LoadEndEvent(time, "owned-part", process: 0) with { ForeignID = "LG001" };
+      var failed = TranslateChunk(unknown, FollowingEvent(time) with { ForeignID = "LG002" });
+      await Assert.That(failed.UnaccountedVisits.Single().Transfers.Single()).IsEqualTo(unknown);
+
+      var load = unknown with { Process = 1, ForeignID = "LG003", TimeUTC = time.AddMinutes(2) };
+      ImmutableHashSet<int> unresolvedFaces = [];
+      mazakCfg = mazakCfg with
+      {
+        ResolveLoadUnloadTransaction = (_, visit) =>
+        {
+          unresolvedFaces = visit.UnaccountedPalletFaces;
+          return ExactLoad(load.ForeignID, material);
+        },
+      };
+      var result = TranslateChunk(load, FollowingEvent(load.TimeUTC) with { ForeignID = "LG004" });
+
+      await Assert.That(unresolvedFaces).IsEquivalentTo([1]);
+      await Assert.That(result.UnaccountedVisits).IsEmpty();
+      await Assert
+        .That(jobLog.MostRecentLogEntryForForeignID(load.ForeignID).Material.Single().MaterialID)
+        .IsEqualTo(material);
+    }
+
+    [Test]
     public async Task UnaccountedFaceKeepsLaterMachiningAndUnloadsUnidentified()
     {
       AddTestJob("owned-job", "owned-part", [Process(inputQueue: "thequeue")]);

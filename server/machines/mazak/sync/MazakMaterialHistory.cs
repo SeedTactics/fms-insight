@@ -73,7 +73,8 @@ public static class MazakMaterialHistory
     var discrepancies = MazakUnaccountedVisit.RecordedEntries(repository, pallet);
     if (discrepancies.IsEmpty)
       return ImmutableDictionary<int, MazakUnaccountedVisit>.Empty;
-    var observedFaces = faces.ToImmutableHashSet();
+    // Zero marks the whole pallet. Expand that discrepancy to observed physical faces.
+    var observedFaces = faces.Where(face => face > 0).ToImmutableHashSet();
     // Transfers on another face can start a new pallet cycle. This lookup spans those
     // boundaries and clears each face only after a later load was recorded there.
     return UnaccountedVisits(discrepancies)
