@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using BlackMaple.MachineFramework;
 using RepositoryLogEntry = BlackMaple.MachineFramework.LogEntry;
 
@@ -21,10 +20,6 @@ public sealed record MazakUnaccountedVisit
   // The controller events retain their qualified repository foreign IDs.
   public required ImmutableList<LogEntry> Transfers { get; init; }
   public required string Reason { get; init; }
-
-  // A delayed audit write retains the cutoff from when the original visit was processed.
-  [JsonInclude]
-  internal long? PreviousPalletCounter { get; init; }
 
   internal RepositoryLogEntry Record(IRepository repository) =>
     repository.RecordGeneralMessage(
@@ -72,21 +67,4 @@ public sealed record MazakUnaccountedVisit
         $"{Controller} could not account for load station {LoadStation}, pallet {Pallet}, CSV {string.Join(", ", Transfers.Select(e => e.ForeignID))}. {Reason}",
       Impact = AlarmImpact.Informational,
     };
-}
-
-internal sealed record PendingMazakVisit(MazakUnaccountedVisit Visit, bool AwaitingReceipt)
-{
-  internal long Cutoff => Visit.PreviousPalletCounter ?? long.MaxValue;
-
-  internal static bool IsCompletedTransfer(
-    RepositoryLogEntry? receipt,
-    LogEntry source,
-    int pallet,
-    int station
-  ) =>
-    receipt is { LogType: LogType.LoadUnloadCycle, StartOfCycle: false }
-    && receipt.Pallet == pallet
-    && receipt.LocationNum == station
-    && receipt.ForeignID == source.ForeignID
-    && receipt.Result == (source.Code == LogCode.LoadEnd ? "LOAD" : "UNLOAD");
 }

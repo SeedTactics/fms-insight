@@ -91,8 +91,8 @@ rather than guessing identities, consuming unrelated queued material, or prevent
 ingestion. Losing track of one visit must not prevent tracking from being reestablished on a
 subsequent visit.
 
-Even when a discrepancy cannot be durably recorded, continuing production takes precedence over
-guaranteeing complete recovery of material tracking after a restart.
+If the repository cannot record a visit or its discrepancy, Insight stops that reconciliation pass.
+The next poll retries from the committed CSV watermark, including after an Insight restart.
 
 ## Schedule quantity and rework
 

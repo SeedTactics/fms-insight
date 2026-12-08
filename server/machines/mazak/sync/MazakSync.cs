@@ -54,7 +54,6 @@ public record MazakState : ICellState
   public int? PalletWithUnprocessedUnloads { get; init; }
   internal ImmutableHashSet<int> PendingExactFaces { get; init; } = [];
   public ImmutableList<MazakUnaccountedVisit> UnaccountedVisits { get; init; } = [];
-  internal ImmutableList<PendingMazakVisit> PendingVisits { get; init; } = [];
   internal string? MachineGroupName { get; init; }
   internal ImmutableList<CurrentStatusAlarm> IngestionDiagnostics { get; init; } = [];
 }
@@ -108,7 +107,6 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
   // Last accepted acquisition's tool attempt, independently of manufacturing/status success.
   private bool lastToolReadFailed;
   private ImmutableList<CurrentStatusAlarm> ingestionDiagnostics = [];
-  private ImmutableList<PendingMazakVisit> pendingVisits = [];
 
   private sealed record TrailingCsvGroup(long FirstObserved, ImmutableList<LogEntry> Entries);
 
@@ -367,7 +365,6 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
         .ToImmutableList(),
     };
     var previousGroup = trailingCsvGroup;
-    var previousPendingVisits = pendingVisits;
     trailingCsvGroup = null;
     var evtResults = LogTranslation.HandleEvents(
       db,
@@ -393,10 +390,8 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       observationTimeUtc: acquisition.DataLoadedAtUtc,
       closeTrailingLoadUnload: mazakConfig.TrailingLoadUnloadQuietPeriods.IsEmpty
         ? null
-        : ConfirmTrailingGroup,
-      pendingVisits: pendingVisits
+        : ConfirmTrailingGroup
     );
-    pendingVisits = evtResults.PendingVisits;
 
     bool ConfirmTrailingGroup(IReadOnlyList<LogEntry> entries)
     {
@@ -444,8 +439,7 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       palletWithUnprocessedUnloads,
       evtResults.PendingExactFaces,
       acquisition.StartedAtUtc,
-      diagnostics,
-      pendingVisits
+      diagnostics
     );
     var result = new MazakReconciliation
     {
@@ -455,12 +449,10 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
         StateUpdated =
           mazakData.Logs.Count > 0
           || evtResults.PalletStatusChanged
-          || !previousPendingVisits.SequenceEqual(pendingVisits)
           || !ingestionDiagnostics.SequenceEqual(diagnostics),
         TimeUntilNextRefresh =
           evtResults.StoppedBecauseRecentMachineEvent
           || evtResults.PalletWithMostRecentEventAsLoadUnloadEnd.HasValue
-          || !pendingVisits.IsEmpty
             ? TimeSpan.FromSeconds(15)
             : TimeSpan.FromMinutes(2),
         StoppedBecauseRecentLogEvent =
@@ -471,7 +463,6 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
         PalletWithUnprocessedUnloads = palletWithUnprocessedUnloads,
         PendingExactFaces = evtResults.PendingExactFaces,
         UnaccountedVisits = evtResults.UnaccountedVisits,
-        PendingVisits = pendingVisits,
         MachineGroupName = machineGroupName,
         IngestionDiagnostics = diagnostics,
       },
@@ -494,8 +485,7 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       state.PalletWithUnprocessedUnloads,
       state.PendingExactFaces,
       state.CurrentStatus.TimeOfCurrentStatusUTC,
-      state.IngestionDiagnostics,
-      state.PendingVisits
+      state.IngestionDiagnostics
     );
 
   private CurrentStatus ProjectStatus(
@@ -505,8 +495,7 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
     int? pendingPallet,
     ImmutableHashSet<int> pendingExactFaces,
     DateTime observedAtUtc,
-    ImmutableList<CurrentStatusAlarm> diagnostics,
-    ImmutableList<PendingMazakVisit> pendingVisits
+    ImmutableList<CurrentStatusAlarm> diagnostics
   )
   {
     var status = BuildCurrentStatus.Build(
@@ -517,8 +506,7 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       machineGroupName,
       pendingPallet,
       pendingExactFaces,
-      observedAtUtc,
-      pendingVisits
+      observedAtUtc
     );
     status = mazakConfig.AdjustCurrentStatus?.Invoke(db, status) ?? status;
     foreach (var diagnostic in diagnostics)

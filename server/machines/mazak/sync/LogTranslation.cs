@@ -35,6 +35,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using BlackMaple.MachineFramework;
+using Microsoft.Data.Sqlite;
 using MWI = BlackMaple.MachineFramework;
 
 namespace MazakMachineInterface
@@ -51,7 +52,6 @@ namespace MazakMachineInterface
     private readonly ImmutableList<ToolPocketRow> tools;
     private readonly DateTime? observationTimeUtc;
     private readonly Func<IReadOnlyList<LogEntry>, bool> closeTrailingLoadUnload;
-    private ImmutableList<PendingMazakVisit> pendingVisits;
 
     private LogTranslation(
       IRepository repo,
@@ -62,8 +62,7 @@ namespace MazakMachineInterface
       MazakConfig mazakConfig,
       ImmutableList<ToolPocketRow> tools,
       DateTime? observationTimeUtc,
-      Func<IReadOnlyList<LogEntry>, bool> closeTrailingLoadUnload,
-      ImmutableList<PendingMazakVisit> pendingVisits
+      Func<IReadOnlyList<LogEntry>, bool> closeTrailingLoadUnload
     )
     {
       this.repo = repo;
@@ -75,7 +74,6 @@ namespace MazakMachineInterface
       this.tools = tools;
       this.observationTimeUtc = observationTimeUtc;
       this.closeTrailingLoadUnload = closeTrailingLoadUnload;
-      this.pendingVisits = pendingVisits;
     }
 
     public static HandleEventResult HandleEvents(
@@ -97,8 +95,7 @@ namespace MazakMachineInterface
         mazakConfig,
         tools,
         observationTimeUtc,
-        closeTrailingLoadUnload: null,
-        pendingVisits: []
+        closeTrailingLoadUnload: null
       );
 
     internal static HandleEventResult HandleEvents(
@@ -110,8 +107,7 @@ namespace MazakMachineInterface
       MazakConfig mazakConfig,
       ImmutableList<ToolPocketRow> tools,
       DateTime? observationTimeUtc,
-      Func<IReadOnlyList<LogEntry>, bool> closeTrailingLoadUnload,
-      ImmutableList<PendingMazakVisit> pendingVisits
+      Func<IReadOnlyList<LogEntry>, bool> closeTrailingLoadUnload
     )
     {
       // Use the repository key throughout translation, including the resolver's receipt lookups.
@@ -133,8 +129,7 @@ namespace MazakMachineInterface
         mazakConfig: mazakConfig,
         tools: tools,
         observationTimeUtc: observationTimeUtc,
-        closeTrailingLoadUnload: closeTrailingLoadUnload,
-        pendingVisits: pendingVisits
+        closeTrailingLoadUnload: closeTrailingLoadUnload
       );
       return t.Process();
     }
@@ -153,7 +148,6 @@ namespace MazakMachineInterface
       public required int? PalletWithMostRecentEventAsLoadUnloadEnd { get; init; }
       internal ImmutableHashSet<int> PendingExactFaces { get; init; } = [];
       public ImmutableList<MazakUnaccountedVisit> UnaccountedVisits { get; init; } = [];
-      internal ImmutableList<PendingMazakVisit> PendingVisits { get; init; } = [];
       public required bool PalletStatusChanged { get; init; }
     }
 
@@ -268,21 +262,9 @@ namespace MazakMachineInterface
     {
       var stoppedFromMcEvt = false;
       int? palForFinalEvts = null;
-      string lastAttemptedFile = null;
       ImmutableHashSet<int> pendingExactFaces = [];
       var unaccounted = ImmutableList.CreateBuilder<MazakUnaccountedVisit>();
-      var attemptedFiles = pendingVisits
-        .SelectMany(p => p.Visit.Transfers)
-        .Select(e => e.ForeignID)
-        .ToImmutableHashSet(StringComparer.Ordinal);
-      RetryPendingWrites(unaccounted);
-
-      foreach (
-        var e in ChunkLulEvents(
-          mazakData.Logs.Where(e => !attemptedFiles.Contains(e.ForeignID)),
-          closeTrailingLoadUnload
-        )
-      )
+      foreach (var e in ChunkLulEvents(mazakData.Logs, closeTrailingLoadUnload))
       {
         if (e.PalletForFinalLULEvents is { } pendingPallet)
         {
@@ -293,29 +275,18 @@ namespace MazakMachineInterface
         else if (e.LulEndChunk != null)
         {
           var records = e.LulEndChunk;
-          lastAttemptedFile = records[^1].ForeignID;
           var requiresResolution = records.Any(entry =>
             RequiresExactResolution(mazakConfig, entry)
           );
-          string reason;
-          long? previousCounter = null;
-          bool awaitingReceipt = false;
-          try
+          var mappedStation = HasMappedLoadStation(mazakConfig, records[0]);
+          if (!mappedStation && !requiresResolution)
           {
-            reason = HandleLoadEnd(
-              records,
-              ref requiresResolution,
-              out previousCounter,
-              out awaitingReceipt
-            );
+            Log.Error("Unmapped load station in Mazak visit {ForeignId}", records[0].ForeignID);
+            continue;
           }
-          catch (Exception ex)
-          {
-            Log.Error(ex, "Error translating log event at time {t}", records[0].TimeUTC);
-            if (!requiresResolution)
-              continue;
-            reason = ex.Message;
-          }
+          var reason = mappedStation
+            ? HandleLoadEnd(records, requiresResolution)
+            : "Unmapped load station in the visit.";
           if (reason is not null)
           {
             var transfer = records.FirstOrDefault(e => RequiresExactResolution(mazakConfig, e))
@@ -331,23 +302,9 @@ namespace MazakMachineInterface
               Pallet = transfer.Pallet > 0 ? mazakConfig.TranslatePalletNumber(transfer.Pallet) : 0,
               Transfers = records.ToImmutableList(),
               Reason = reason,
-              PreviousPalletCounter = previousCounter,
             };
-            if (awaitingReceipt)
-            {
-              pendingVisits = pendingVisits.Add(new(visit, AwaitingReceipt: true));
-              continue;
-            }
+            visit.Record(repo);
             unaccounted.Add(visit);
-            try
-            {
-              visit.Record(repo);
-            }
-            catch (Exception ex)
-            {
-              Log.Error(ex, "Unable to record the Mazak visit discrepancy {@Visit}", visit);
-              pendingVisits = pendingVisits.Add(new(visit, AwaitingReceipt: false));
-            }
             continue;
           }
           try
@@ -365,7 +322,6 @@ namespace MazakMachineInterface
         }
         else if (e.NonLulEndEvt != null)
         {
-          lastAttemptedFile = e.NonLulEndEvt.ForeignID;
           try
           {
             if (!HandleNonLulEndEvent(e.NonLulEndEvt))
@@ -373,35 +329,30 @@ namespace MazakMachineInterface
               stoppedFromMcEvt = true;
               break;
             }
-            else
-            {
-              onMazakLog(e);
-            }
+          }
+          catch (Exception ex)
+            when (ex is ArgumentException or FormatException or IndexOutOfRangeException)
+          {
+            Log.Error(ex, "Invalid Mazak event {ForeignId}", e.NonLulEndEvt.ForeignID);
+            continue;
+          }
+          try
+          {
+            onMazakLog(e);
           }
           catch (Exception ex)
           {
-            Log.Error(ex, "Error translating log event at time {t}", e.NonLulEndEvt.TimeUTC);
+            Log.Error(
+              ex,
+              "Notification failed after translating Mazak event {ForeignId}",
+              e.NonLulEndEvt.ForeignID
+            );
           }
         }
       }
 
-      // A later event may have been recorded after a temporary repository failure. Give
-      // older pending writes one more chance before the caller acknowledges those CSVs.
-      if (lastAttemptedFile is not null && !pendingVisits.IsEmpty)
-        RetryPendingWrites(unaccounted, beforeForeignId: lastAttemptedFile);
-
-      bool palStChanged = false;
-      if (!stoppedFromMcEvt && !palForFinalEvts.HasValue)
-      {
-        try
-        {
-          palStChanged = CheckPalletStatusMatchesLogs();
-        }
-        catch (Exception ex) when (!pendingVisits.IsEmpty)
-        {
-          Log.Error(ex, "Unable to reconcile Mazak pallet status while retaining pending visits");
-        }
-      }
+      bool palStChanged =
+        !stoppedFromMcEvt && !palForFinalEvts.HasValue && CheckPalletStatusMatchesLogs();
 
       return new HandleEventResult()
       {
@@ -409,104 +360,26 @@ namespace MazakMachineInterface
         PalletWithMostRecentEventAsLoadUnloadEnd = palForFinalEvts,
         PendingExactFaces = pendingExactFaces,
         UnaccountedVisits = unaccounted.ToImmutable(),
-        PendingVisits = pendingVisits,
         PalletStatusChanged = palStChanged,
       };
     }
 
-    private bool AllTransfersRecorded(IReadOnlyList<LogEntry> transfers, int pallet, int station) =>
-      transfers.All(transfer =>
-        repo.GetLogEntriesForForeignID(transfer.ForeignID)
-          .Any(receipt => PendingMazakVisit.IsCompletedTransfer(receipt, transfer, pallet, station))
-      );
-
-    private void RetryPendingWrites(
-      ImmutableList<MazakUnaccountedVisit>.Builder unaccounted,
-      string beforeForeignId = null
-    )
+    private string HandleLoadEnd(IReadOnlyList<LogEntry> es, bool requiresResolution)
     {
-      foreach (var pending in pendingVisits)
-      {
-        var visit = pending.Visit;
-        var lastForeignId = visit.Transfers[^1].ForeignID;
-        if (
-          beforeForeignId is not null
-          && StringComparer.Ordinal.Compare(lastForeignId, beforeForeignId) >= 0
-        )
-          continue;
-
-        var retry = pending;
-        try
-        {
-          if (pending.AwaitingReceipt)
-          {
-            if (AllTransfersRecorded(visit.Transfers, visit.Pallet, visit.LoadStation))
-            {
-              pendingVisits = pendingVisits.Remove(pending);
-              continue;
-            }
-            retry = pending with { AwaitingReceipt = false };
-            unaccounted.Add(visit);
-          }
-
-          if (visit.PreviousPalletCounter is null && visit.Pallet > 0)
-          {
-            // A failed pallet-history read can leave the initial cutoff unavailable.
-            // Preserve any replacement load that has since established custody.
-            var firstLaterLoad = repo.GetPalletLogEntries(
-                visit.Pallet,
-                LogType.LoadUnloadCycle,
-                "LOAD"
-              )
-              .FirstOrDefault(log =>
-                !log.StartOfCycle
-                && StringComparer.Ordinal.Compare(lastForeignId, log.ForeignID) < 0
-              );
-            if (firstLaterLoad is not null)
-              visit = visit with { PreviousPalletCounter = firstLaterLoad.Counter - 1 };
-            retry = retry with { Visit = visit };
-          }
-          if (
-            !repo.GetLogEntriesForForeignID(lastForeignId)
-              .Any(log => log.Pallet == visit.Pallet && MazakUnaccountedVisit.Read(log) is not null)
-          )
-            visit.Record(repo);
-          pendingVisits = pendingVisits.Remove(pending);
-        }
-        catch (Exception ex)
-        {
-          pendingVisits = pendingVisits.Replace(pending, retry);
-          Log.Error(ex, "Unable to reconcile the pending Mazak visit {@Visit}", visit);
-        }
-      }
-    }
-
-    private string HandleLoadEnd(
-      IReadOnlyList<LogEntry> es,
-      ref bool requiresResolution,
-      out long? previousCounter,
-      out bool awaitingReceipt
-    )
-    {
-      previousCounter = null;
-      awaitingReceipt = false;
       if (requiresResolution && es[0].Pallet <= 0)
         return "An exact load or unload requires a valid native pallet number.";
       int pallet = mazakConfig.TranslatePalletNumber(es[0].Pallet);
       var current =
         pallet > 0 ? repo.CurrentPalletLog(pallet, includeLastPalletCycleEvt: true) : [];
-      previousCounter = current.LastOrDefault()?.Counter ?? 0;
       if (current.Count > 0 && current[0].LogType == LogType.PalletCycle)
         current.RemoveAt(0);
       int loadStation = mazakConfig.TranslateLoadStationNumber(es[0].StationNumber);
-      var pending = PendingForPallet(pallet);
-      var filtered = MazakMaterialHistory.WithoutStalePalletMaterial(current, pending);
+      var filtered = MazakMaterialHistory.WithoutStalePalletMaterial(current);
       var cycle = filtered as List<MWI.LogEntry> ?? filtered.ToList();
       var unknownFaces = MazakMaterialHistory.UnaccountedFaces(
         repo,
         pallet,
-        es.SelectMany(e => new[] { e.Process, e.Process - 1 }),
-        pending
+        es.SelectMany(e => new[] { e.Process, e.Process - 1 })
       );
       // Later visits on the same face may establish verified material again. Ordinary
       // selection could turn the discrepancy into a guessed manufacturing receipt.
@@ -555,7 +428,7 @@ namespace MazakMachineInterface
             );
           }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not SqliteException)
         {
           if (requiresResolution)
             return ex.Message;
@@ -572,39 +445,27 @@ namespace MazakMachineInterface
         try
         {
           RecordLoadUnload(exactLoads, exactUnloads, basketCompletion);
-          AnchorPendingVisits(pallet, previousCounter.Value);
           return null;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not SqliteException)
         {
-          // Repository notifications run after SQLite commits. Check the completed transfers
-          // before falling back, including when another event shares the same foreign ID.
-          bool committed;
-          try
-          {
-            committed = AllTransfersRecorded(es, pallet, loadStation);
-          }
-          catch (Exception probeError)
-          {
-            Log.Error(
-              probeError,
-              "Unable to check the durable result of Mazak load/unload {ForeignId}",
-              es[0].ForeignID
-            );
-            requiresResolution = true;
-            awaitingReceipt = true;
-            return ex.Message;
-          }
-          if (committed)
-          {
-            AnchorPendingVisits(pallet, previousCounter.Value);
-            Log.Error(
-              ex,
-              "Exact Mazak L/U {ForeignId} committed but notification failed. Consuming without replay.",
-              es[0].ForeignID
-            );
+          // Repository notifications run after commit. A failed receipt read escapes to the
+          // next poll, which can distinguish rollback from commit using the watermark.
+          if (
+            es.All(transfer =>
+              repo.GetLogEntriesForForeignID(transfer.ForeignID)
+                .Any(receipt =>
+                  receipt is { LogType: LogType.LoadUnloadCycle, StartOfCycle: false }
+                  && receipt.ForeignID == transfer.ForeignID
+                  && receipt.Pallet == pallet
+                  && receipt.LocationNum == loadStation
+                  && receipt.Result == (transfer.Code == LogCode.LoadEnd ? "LOAD" : "UNLOAD")
+                )
+            )
+          )
             return null;
-          }
+          if (ex is not (ArgumentException or ConflictRequestException))
+            throw;
           if (requiresResolution)
             return ex.Message;
           Log.Error(
@@ -1191,30 +1052,11 @@ namespace MazakMachineInterface
     #endregion
 
     #region Material
-    private ImmutableList<PendingMazakVisit> PendingForPallet(int pallet) =>
-      pendingVisits.FindAll(pending => pending.Visit.Pallet == pallet);
-
-    private void AnchorPendingVisits(int pallet, long previousCounter)
-    {
-      foreach (var pending in pendingVisits)
-        if (pending.Visit.Pallet == pallet && pending.Visit.PreviousPalletCounter is null)
-          pendingVisits = pendingVisits.Replace(
-            pending,
-            pending with
-            {
-              Visit = pending.Visit with { PreviousPalletCounter = previousCounter },
-            }
-          );
-    }
-
     private List<MWI.LogEntry> ReadPalletHistory(int pallet)
     {
       if (pallet <= 0)
         return [];
-      var history = MazakMaterialHistory.WithoutStalePalletMaterial(
-        repo.CurrentPalletLog(pallet),
-        PendingForPallet(pallet)
-      );
+      var history = MazakMaterialHistory.WithoutStalePalletMaterial(repo.CurrentPalletLog(pallet));
       return history as List<MWI.LogEntry> ?? history.ToList();
     }
 
@@ -1261,12 +1103,7 @@ namespace MazakMachineInterface
     )
     {
       var pallet = mazakConfig.TranslatePalletNumber(e.Pallet);
-      var unknownFaces = MazakMaterialHistory.UnaccountedFaces(
-        repo,
-        pallet,
-        [e.Process],
-        PendingForPallet(pallet)
-      );
+      var unknownFaces = MazakMaterialHistory.UnaccountedFaces(repo, pallet, [e.Process]);
       if (unknownFaces.ContainsKey(e.Process))
         return [];
       FindSchedule(e.FullPartName, e.Process, out string unique, out int numProc, out int jobProc);

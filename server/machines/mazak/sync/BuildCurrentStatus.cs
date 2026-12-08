@@ -96,8 +96,7 @@ namespace MazakMachineInterface
         && mazakData is MazakAllDataAndLogs { Logs: { } logs }
           ? LogTranslation.TrailingExactFaces(mazakCfg, logs, mazakCfg.InversePalletNumber(pallet))
           : [],
-        utcNow,
-        []
+        utcNow
       );
 
     internal static CurrentStatus Build(
@@ -108,8 +107,7 @@ namespace MazakMachineInterface
       string machineGroupName,
       int? palletWithUnprocessedUnloads,
       ImmutableHashSet<int> pendingFaces,
-      DateTime utcNow,
-      ImmutableList<PendingMazakVisit> pendingVisits
+      DateTime utcNow
     )
     {
       //Load process and path numbers
@@ -295,19 +293,13 @@ namespace MazakMachineInterface
                 .Where(action => action.LoadStation == palLoc.Num)
                 .Select(action => action.Process)
             );
-          var pending = pendingVisits.FindAll(visit => visit.Visit.Pallet == palName);
-          var unaccounted = MazakMaterialHistory.UnaccountedFaces(
-            jobDB,
-            palName,
-            observedFaces,
-            pending
-          );
+          var unaccounted = MazakMaterialHistory.UnaccountedFaces(jobDB, palName, observedFaces);
           diagnostics.UnionWith(unaccounted.Values.Select(visit => visit.Alarm()));
           var pendingOnPallet = palletWithUnprocessedUnloads == palName;
           var palletUnresolvedFaces = (
             pendingOnPallet ? pendingFaces : ImmutableHashSet<int>.Empty
           ).Union(unaccounted.Keys);
-          var oldCycles = MazakMaterialHistory.WithoutStalePalletMaterial(palletHistory, pending);
+          var oldCycles = MazakMaterialHistory.WithoutStalePalletMaterial(palletHistory);
           var removals = MazakMaterialHistory.LoadRemovalCounters(
             jobDB,
             oldCycles.SelectMany(e => e.Material).Select(m => m.MaterialID)
