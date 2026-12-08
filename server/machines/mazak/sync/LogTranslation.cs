@@ -249,25 +249,53 @@ namespace MazakMachineInterface
       }
     }
 
+    private int PalletFace(LogEntry entry) => PalletFace(entry, out _);
+
+    private int PalletFace(LogEntry entry, out bool split) =>
+      PalletFace(mazakData, entry, GetJob, out split);
+
+    private static int PalletFace(
+      MazakAllData data,
+      LogEntry entry,
+      Func<string, Job> job,
+      out bool split
+    )
+    {
+      var schedule = data.Schedules.FirstOrDefault(s =>
+        s.PartName == entry.FullPartName && !string.IsNullOrEmpty(s.Comment)
+      );
+      var part = data.Parts?.FirstOrDefault(p => p.PartName == entry.FullPartName);
+      var comment = MazakPart.ParseCommentInfo(schedule?.Comment ?? part?.Comment);
+      split = comment.IsSplit;
+      return MazakPart.PalletFace(
+        comment,
+        entry.Process,
+        part,
+        comment.IsSplit ? job(comment.Unique) : null
+      );
+    }
+
     private static ImmutableHashSet<int> ExactFaces(
       MazakConfig config,
-      IEnumerable<LogEntry> transfers
+      IEnumerable<LogEntry> transfers,
+      Func<LogEntry, int> palletFace
     ) =>
       transfers
         .Where(e => e.Pallet > 0 && RequiresExactResolution(config, e))
-        .Select(e => Math.Max(0, e.Process))
+        .Select(palletFace)
         .ToImmutableHashSet();
 
     internal static ImmutableHashSet<int> TrailingExactFaces(
       MazakConfig config,
-      IEnumerable<LogEntry> entries,
+      MazakAllDataAndLogs data,
+      IRepository repository,
       int rawPallet
     ) =>
       !config.ExactLoadUnloadStations.IsEmpty
-      && ChunkLulEvents(entries).LastOrDefault()
+      && ChunkLulEvents(data.Logs).LastOrDefault()
         is { PalletForFinalLULEvents: { } pending, LulEndChunk: { } transfers }
       && pending == rawPallet
-        ? ExactFaces(config, transfers)
+        ? ExactFaces(config, transfers, e => PalletFace(data, e, repository.LoadJob, out _))
         : [];
 
     private HandleEventResult Process()
@@ -280,7 +308,7 @@ namespace MazakMachineInterface
         if (e.PalletForFinalLULEvents is { } pendingPallet)
         {
           palForFinalEvts = pendingPallet;
-          pendingExactFaces = ExactFaces(mazakConfig, e.LulEndChunk);
+          pendingExactFaces = ExactFaces(mazakConfig, e.LulEndChunk, PalletFace);
           break;
         }
         else if (e.LulEndChunk != null)
@@ -295,6 +323,8 @@ namespace MazakMachineInterface
             || mazakConfig.TranslatePalletNumber(records[0].Pallet) < 0
             || requiresResolution && records[0].Pallet == 0
               ? "The visit requires a valid pallet number."
+            : records.Any(entry => entry.Process <= 0)
+              ? "Every transfer in the visit requires a positive native process."
             : records.Any(entry => entry.FixedQuantity <= 0)
               ? "Every transfer in the visit requires a positive quantity."
             : null;
@@ -325,6 +355,7 @@ namespace MazakMachineInterface
                   ? Math.Max(0, mazakConfig.TranslatePalletNumber(transfer.Pallet))
                   : 0,
               Transfers = records.ToImmutableList(),
+              AffectedFaces = records.Select(PalletFace).ToImmutableHashSet(),
               Reason = reason,
             };
             visit.Record(repo);
@@ -380,17 +411,17 @@ namespace MazakMachineInterface
       int pallet = mazakConfig.TranslatePalletNumber(es[0].Pallet);
       int loadStation = mazakConfig.TranslateLoadStationNumber(es[0].StationNumber);
       var cycle = ReadPalletHistory(pallet);
-      var unknownFaces = MazakMaterialHistory.UnaccountedFaces(
-        repo,
-        pallet,
-        es.SelectMany(e => new[] { e.Process, e.Process - 1 })
-      );
-      // Later visits on the same face may establish verified material again. Ordinary
-      // selection could turn the discrepancy into a guessed manufacturing receipt.
-      requiresResolution |= es.Any(e =>
-        unknownFaces.ContainsKey(e.Process)
-        || (e.Code == LogCode.LoadEnd && e.Process > 1 && unknownFaces.ContainsKey(e.Process - 1))
-      );
+      var faces = es.SelectMany(e =>
+        {
+          var face = PalletFace(e, out var split);
+          return !split && e.Code == LogCode.LoadEnd && e.Process > 1
+            ? new[] { face, e.Process - 1 }
+            : [face];
+        })
+        .ToImmutableHashSet();
+      var unknownFaces = MazakMaterialHistory.UnaccountedFaces(repo, pallet, faces);
+      // Ordinary selection could turn a discrepancy into a guessed manufacturing receipt.
+      requiresResolution |= faces.Contains(0) || unknownFaces.Keys.Any(faces.Contains);
 
       if (mazakConfig.ResolveLoadUnloadTransaction is { } resolve)
       {
@@ -594,7 +625,8 @@ namespace MazakMachineInterface
           JobUnique = unique,
           Process = process,
           Path = 1,
-          Face = e.Process,
+          Face = PalletFace(e),
+          NativeProcess = e.Process,
           Quantity = e.FixedQuantity,
         };
       }
@@ -1156,8 +1188,9 @@ namespace MazakMachineInterface
     )
     {
       var pallet = mazakConfig.TranslatePalletNumber(e.Pallet);
-      var unknownFaces = MazakMaterialHistory.UnaccountedFaces(repo, pallet, [e.Process]);
-      if (unknownFaces.ContainsKey(e.Process))
+      var face = PalletFace(e, out var split);
+      var unknownFaces = MazakMaterialHistory.UnaccountedFaces(repo, pallet, [face]);
+      if (face == 0 || unknownFaces.ContainsKey(face))
         return [];
       FindSchedule(e.FullPartName, e.Process, out string unique, out int numProc, out int jobProc);
 
@@ -1165,7 +1198,8 @@ namespace MazakMachineInterface
         jobPartName: e.JobPartName,
         proc: jobProc,
         isUnloadEnd: e.Code == LogCode.UnloadEnd,
-        oldEvents: oldEvents
+        oldEvents: oldEvents,
+        face: split ? face : null
       );
 
       if (GetJob(unique) == null)
@@ -1182,7 +1216,7 @@ namespace MazakMachineInterface
           ret.Add(
             new LogMaterialAndPath()
             {
-              Mat = byMatId.GetValueAtIndex(0),
+              Mat = byMatId.GetValueAtIndex(0) with { Face = face },
               PartName = e.JobPartName,
               Unique = unique,
             }
@@ -1205,7 +1239,7 @@ namespace MazakMachineInterface
                   out var _
                 ),
                 Process = jobProc,
-                Face = e.Process,
+                Face = face,
               },
               PartName = e.JobPartName,
               Unique = unique,
@@ -1232,7 +1266,8 @@ namespace MazakMachineInterface
       string jobPartName,
       int proc,
       bool isUnloadEnd,
-      IReadOnlyList<MWI.LogEntry> oldEvents
+      IReadOnlyList<MWI.LogEntry> oldEvents,
+      int? face = null
     )
     {
       var byMatId = new SortedList<long, EventLogMaterial>();
@@ -1262,6 +1297,7 @@ namespace MazakMachineInterface
           if (
             mat.PartName == jobPartName
             && mat.Process == proc
+            && (face is null || mat.Face == face)
             && mat.MaterialID >= 0
             && !MazakMaterialHistory.WasRemovedAfter(removals, mat.MaterialID, oldEvents[i].Counter)
             && !byMatId.ContainsKey(mat.MaterialID)
@@ -1470,7 +1506,7 @@ namespace MazakMachineInterface
           {
             MaterialIDs = mats.ToImmutable(),
             Process = jobProc,
-            FaceNum = e.Process,
+            FaceNum = PalletFace(e),
             Path = 1,
             ActiveOperationTime = CalculateActiveLoadTime(job, jobProc, e.FixedQuantity),
             ForeignID = e.ForeignID,
@@ -1564,7 +1600,7 @@ namespace MazakMachineInterface
           {
             MaterialIDToDestination = matToQueue.ToImmutable(),
             Process = unloadProcess,
-            FaceNum = e.Process,
+            FaceNum = PalletFace(e),
             ActiveOperationTime = CalculateActiveUnloadTime(mats),
             ForeignID = e.ForeignID,
             AdditionalData =
@@ -1651,8 +1687,20 @@ namespace MazakMachineInterface
           var unique = scheduleComment.Unique;
           var fmsProc = scheduleComment.JobProcessForMazakProcess(st.PartProcessNumber);
 
+          var face = scheduleComment.IsSplit
+            ? MazakPart.PalletFace(
+              scheduleComment,
+              st.PartProcessNumber,
+              mazakData.Parts?.FirstOrDefault(p => p.PartName == sch.PartName),
+              GetJob(unique)
+            )
+            : (int?)null;
           var matchingMats = matsOnPal
-            .Where(m => m.JobUniqueStr == unique && m.Process == fmsProc)
+            .Where(m =>
+              m.JobUniqueStr == unique
+              && m.Process == fmsProc
+              && (face is null or 0 || m.Face == face)
+            )
             .ToList();
 
           if (matchingMats.Count < st.FixQuantity)

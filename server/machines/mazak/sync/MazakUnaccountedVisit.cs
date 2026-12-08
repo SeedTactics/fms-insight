@@ -19,7 +19,13 @@ public sealed record MazakUnaccountedVisit
 
   // The controller events retain their qualified repository foreign IDs.
   public required ImmutableList<LogEntry> Transfers { get; init; }
+
+  // Zero represents an unknown subposition. Older records derive faces from their raw transfers.
+  public ImmutableHashSet<int>? AffectedFaces { get; init; }
   public required string Reason { get; init; }
+
+  internal IEnumerable<int> PalletFaces() =>
+    AffectedFaces ?? Transfers.Select(e => System.Math.Max(0, e.Process)).ToImmutableHashSet();
 
   internal RepositoryLogEntry Record(IRepository repository) =>
     repository.RecordGeneralMessage(

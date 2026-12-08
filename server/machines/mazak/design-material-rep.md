@@ -59,9 +59,11 @@ leave in A's transfer. A controller simulation for this fixture must report the 
 even when Insight has lost track of one serial. A visit can also unload one set and load another.
 
 Each end CSV supplies the full native part name, native process, `FixedQuantity`, pallet and
-station. The installed part-process definition supplies the fixture. Insight associates the serials
-using its queue and pallet history or an integration's exact load/unload resolver. A missing receipt
-can leave the identities uncertain even when Mazak reported the physical transfer.
+station. The installed part-process definition supplies the fixture. For split schedules, Insight
+records the fixture subgroup as the face. Combined schedules retain the native process as the face
+for compatibility. Insight associates serials using its queue and pallet history or an integration's
+exact load/unload resolver. A missing receipt can leave the identities uncertain even when Mazak
+reported the physical transfer.
 
 The reader groups related end records for a pallet visit so elapsed time can be distributed across
 the operations. Mazak publishes the face CSVs together at visit completion, but the files do not

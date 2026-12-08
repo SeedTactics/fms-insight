@@ -41,8 +41,8 @@ using Microsoft.Extensions.Configuration;
 
 namespace MazakMachineInterface
 {
-  // One normalized external face event. Face is the Mazak process/fixture face; Process is
-  // the FMS manufacturing process (which can differ for split schedules). Path is currently 1.
+  // One normalized transfer. Face identifies a subposition on the pallet. Process is the
+  // FMS manufacturing process and Path is currently 1.
   public sealed record MazakLoadUnloadFace
   {
     public required string ForeignId { get; init; }
@@ -51,6 +51,9 @@ namespace MazakMachineInterface
     public required int Process { get; init; }
     public required int Path { get; init; }
     public required int Face { get; init; }
+
+    // Process number from the controller record. Split schedules report native process 1.
+    public int? NativeProcess { get; init; }
     public required int Quantity { get; init; }
   }
 
@@ -63,7 +66,7 @@ namespace MazakMachineInterface
     public required ImmutableList<MazakLoadUnloadFace> Unloads { get; init; }
     public required ImmutableList<BlackMaple.MachineFramework.LogEntry> CurrentPalletLog { get; init; }
 
-    // Native Mazak faces whose current material identities cannot be established.
+    // Pallet subpositions whose current material identities cannot be established.
     public ImmutableHashSet<int> UnaccountedPalletFaces { get; init; } = [];
   }
 

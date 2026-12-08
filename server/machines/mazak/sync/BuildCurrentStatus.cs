@@ -93,8 +93,13 @@ namespace MazakMachineInterface
         machineGroupName,
         palletWithUnprocessedUnloads,
         palletWithUnprocessedUnloads is int pallet
-        && mazakData is MazakAllDataAndLogs { Logs: { } logs }
-          ? LogTranslation.TrailingExactFaces(mazakCfg, logs, mazakCfg.InversePalletNumber(pallet))
+        && mazakData is MazakAllDataAndLogs { Logs: not null } data
+          ? LogTranslation.TrailingExactFaces(
+            mazakCfg,
+            data,
+            jobDB,
+            mazakCfg.InversePalletNumber(pallet)
+          )
           : [],
         utcNow
       );
@@ -133,6 +138,32 @@ namespace MazakMachineInterface
       // For split schedules, the Mazak PartProcessNumber on the pallet sub-status is always 1,
       // but the FMS job process can be 2+ for later split processes. Track it here.
       var splitFmsProcBySchID = new Dictionary<long, int>();
+
+      var splitFaceBySchedule = new Dictionary<long, int>();
+      int FaceForAssignment(MazakPalletSubStatusRow assignment) =>
+        splitFaceBySchedule.GetValueOrDefault(assignment.ScheduleID, assignment.PartProcessNumber);
+
+      int FaceForAction(LoadAction action)
+      {
+        var comment = MazakPart.ParseCommentInfo(action.Comment);
+        if (!comment.IsSplit)
+          return action.Process;
+        var schedule = mazakData.Schedules.FirstOrDefault(s =>
+          s.Comment == action.Comment
+          && (
+            s.PartName == action.Part
+            || s.PartName.StartsWith(action.Part + ":", StringComparison.Ordinal)
+          )
+        );
+        return schedule is not null && splitFaceBySchedule.TryGetValue(schedule.Id, out var face)
+          ? face
+          : MazakPart.PalletFace(
+            comment,
+            action.Process,
+            null,
+            jobsByUniq.GetValueOrDefault(comment.Unique)?.DbJob
+          );
+      }
 
       long precedence = 0;
       foreach (var schRow in mazakData.Schedules.OrderBy(s => s.DueDate).ThenBy(s => s.Priority))
@@ -226,6 +257,13 @@ namespace MazakMachineInterface
           };
           jobsByUniq.Add(jobUnique, job);
         }
+        if (scheduleComment.IsSplit)
+          splitFaceBySchedule[schRow.Id] = MazakPart.PalletFace(
+            scheduleComment,
+            1,
+            partRow,
+            job.DbJob
+          );
         jobUniqBySchID.Add(schRow.Id, jobUnique);
 
         if (scheduleComment.IsSplit)
@@ -286,12 +324,10 @@ namespace MazakMachineInterface
           var assignments = mazakData
             .PalletSubStatuses.Where(p => p.PalletNumber == palRow.PalletNumber)
             .ToImmutableList();
-          var observedFaces = assignments.Select(p => p.PartProcessNumber);
+          var observedFaces = assignments.Select(FaceForAssignment);
           if (palLoc.Location == PalletLocationEnum.LoadUnload)
             observedFaces = observedFaces.Concat(
-              currentLoads
-                .Where(action => action.LoadStation == palLoc.Num)
-                .Select(action => action.Process)
+              currentLoads.Where(action => action.LoadStation == palLoc.Num).Select(FaceForAction)
             );
           var unaccounted = MazakMaterialHistory.UnaccountedFaces(jobDB, palName, observedFaces);
           diagnostics.UnionWith(unaccounted.Values.Select(visit => visit.Alarm()));
@@ -314,9 +350,10 @@ namespace MazakMachineInterface
             if (!jobUniqBySchID.ContainsKey(palSub.ScheduleID))
               continue;
 
+            var face = FaceForAssignment(palSub);
             palletsByName[palName] = palletsByName[palName] with
             {
-              NumFaces = Math.Max(palletsByName[palName].NumFaces, palSub.PartProcessNumber),
+              NumFaces = Math.Max(palletsByName[palName].NumFaces, face),
             };
 
             var job = jobsByUniq[jobUniqBySchID[palSub.ScheduleID]];
@@ -328,7 +365,7 @@ namespace MazakMachineInterface
               : palSub.PartProcessNumber;
 
             var matIDs = new Queue<long>(
-              MazakMaterialHistory.IncludesFace(palletUnresolvedFaces, palSub.PartProcessNumber)
+              face == 0 || MazakMaterialHistory.IncludesFace(palletUnresolvedFaces, face)
                 ? []
                 : FindMatIDsFromOldCycles(
                   oldCycles,
@@ -336,13 +373,13 @@ namespace MazakMachineInterface
                   job,
                   palFmsProc,
                   jobDB,
-                  removals
+                  removals,
+                  splitFmsProcBySchID.ContainsKey(palSub.ScheduleID) ? face : null
                 )
             );
 
             for (int i = 1; i <= palSub.FixQuantity; i++)
             {
-              int face = palSub.PartProcessNumber;
               long matID = -1;
               if (matIDs.Count > 0)
                 matID = matIDs.Dequeue();
@@ -360,12 +397,7 @@ namespace MazakMachineInterface
                 currentProcessBeforeLoad,
                 palLoc
               );
-              var unload = CheckUnload(
-                currentLoads,
-                job.UniqueStr,
-                palSub.PartProcessNumber,
-                palLoc
-              );
+              var unload = CheckUnload(currentLoads, job.UniqueStr, palFmsProc, palLoc);
 
               var action = new InProcessMaterialAction()
               {
@@ -378,7 +410,7 @@ namespace MazakMachineInterface
                 action = new InProcessMaterialAction()
                 {
                   Type = InProcessMaterialAction.ActionType.Loading,
-                  LoadOntoFace = currentProcessBeforeLoad + 1,
+                  LoadOntoFace = FaceForAction(loadNext),
                   LoadOntoPalletNum = palName,
                   ProcessAfterLoad = currentProcessBeforeLoad + 1,
                   PathAfterLoad = 1,
@@ -479,7 +511,8 @@ namespace MazakMachineInterface
               removals,
               partNameToNumProc,
               fmsSettings,
-              palletUnresolvedFaces
+              palletUnresolvedFaces,
+              FaceForAction
             );
           }
         }
@@ -922,7 +955,8 @@ namespace MazakMachineInterface
           && loc.Num == act.LoadStation
           && !string.IsNullOrEmpty(act.Comment)
           && unique == MazakPart.UniqueFromComment(act.Comment)
-          && process == act.Process
+          && process
+            == MazakPart.ParseCommentInfo(act.Comment).JobProcessForMazakProcess(act.Process)
           && act.Qty >= 1
         )
         {
@@ -952,7 +986,8 @@ namespace MazakMachineInterface
       IReadOnlyDictionary<long, long> removals,
       IReadOnlyDictionary<string, int> partNameToNumProc,
       FMSSettings fmsSettings,
-      ImmutableHashSet<int> unresolvedFaces
+      ImmutableHashSet<int> unresolvedFaces,
+      Func<LoadAction, int> faceForAction
     )
     {
       var queuedMats = new Dictionary<(string uniq, int proc), List<QueuedMaterial>>();
@@ -981,10 +1016,19 @@ namespace MazakMachineInterface
         // job process is encoded in the comment.
         var fmsUnloadProc = unloadComment.JobProcessForMazakProcess(unload.Process);
 
+        var unloadFace = faceForAction(unload);
         var matIDs = new Queue<long>(
-          MazakMaterialHistory.IncludesFace(unresolvedFaces, unload.Process)
+          unloadFace == 0 || MazakMaterialHistory.IncludesFace(unresolvedFaces, unloadFace)
             ? []
-            : FindMatIDsFromOldCycles(oldCycles, false, job, fmsUnloadProc, log, removals)
+            : FindMatIDsFromOldCycles(
+              oldCycles,
+              false,
+              job,
+              fmsUnloadProc,
+              log,
+              removals,
+              unloadComment.IsSplit ? unloadFace : null
+            )
         );
 
         InProcessMaterialAction loadAction = null;
@@ -1087,7 +1131,7 @@ namespace MazakMachineInterface
               {
                 Type = InProcessMaterialLocation.LocType.OnPallet,
                 PalletNum = palletName,
-                Face = unload.Process,
+                Face = unloadFace,
               },
               Action = action,
             }
@@ -1118,6 +1162,7 @@ namespace MazakMachineInterface
           // For split schedules, operation.Process is always 1 (the Mazak process); the actual
           // FMS job process is encoded in the comment.
           var fmsOperationProc = operationComment.JobProcessForMazakProcess(operation.Process);
+          var loadFace = faceForAction(operation);
 
           // Check for queued material
           List<BlackMaple.MachineFramework.QueuedMaterial> queuedMat = null;
@@ -1134,7 +1179,8 @@ namespace MazakMachineInterface
             var queue = job.Processes[fmsOperationProc - 1][0].InputQueue;
             if (
               !string.IsNullOrEmpty(queue)
-              && !MazakMaterialHistory.IncludesFace(unresolvedFaces, operation.Process)
+              && loadFace > 0
+              && !MazakMaterialHistory.IncludesFace(unresolvedFaces, loadFace)
             )
             {
               var key = (uniq: uniq, proc: fmsOperationProc);
@@ -1196,7 +1242,7 @@ namespace MazakMachineInterface
               {
                 Type = InProcessMaterialAction.ActionType.Loading,
                 LoadOntoPalletNum = palletName,
-                LoadOntoFace = fmsOperationProc,
+                LoadOntoFace = loadFace,
                 ProcessAfterLoad = fmsOperationProc,
                 PathAfterLoad = 1,
                 ElapsedLoadUnloadTime = elapsedLoadTime,
@@ -1261,7 +1307,8 @@ namespace MazakMachineInterface
       CurrentJob job,
       int proc,
       IRepository log,
-      IReadOnlyDictionary<long, long> removals
+      IReadOnlyDictionary<long, long> removals,
+      int? face
     )
     {
       if (job == null)
@@ -1333,7 +1380,11 @@ namespace MazakMachineInterface
             )
           )
           .Where(m =>
-            m != null && m.MaterialID >= 0 && m.JobUniqueStr == job.UniqueStr && m.Process == proc
+            m != null
+            && m.MaterialID >= 0
+            && m.JobUniqueStr == job.UniqueStr
+            && m.Process == proc
+            && (face is null || m.Face == face)
           )
           .Select(m => m.MaterialID)
           .Distinct()

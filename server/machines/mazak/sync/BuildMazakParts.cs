@@ -60,6 +60,36 @@ namespace MazakMachineInterface
       }
     }
 
+    internal static int PalletFace(
+      MazakCommentInfo comment,
+      int nativeProcess,
+      MazakPartRow part,
+      Job job
+    )
+    {
+      if (nativeProcess <= 0)
+        return 0;
+      if (!comment.IsSplit)
+        return nativeProcess;
+
+      // Insight-generated fixture names end in the physical subgroup.
+      var fixture = part?.Processes.FirstOrDefault(p => p.ProcessNumber == nativeProcess)?.Fixture;
+      if (
+        fixture?.StartsWith("F:", StringComparison.Ordinal) == true
+        && int.TryParse(fixture.AsSpan(fixture.LastIndexOf(':') + 1), out var subgroup)
+        && subgroup > 0
+      )
+        return subgroup;
+      if (
+        job is not null
+        && comment.FmsProcess > 0
+        && comment.FmsProcess <= job.Processes.Count
+        && job.Processes[comment.FmsProcess - 1].Paths.FirstOrDefault() is { } path
+      )
+        return path.Face is > 0 ? path.Face.Value : nativeProcess;
+      return 0;
+    }
+
     /*
       Mazak parts and schedules use two different comment formats to identify the unique:
 

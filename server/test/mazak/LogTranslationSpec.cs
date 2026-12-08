@@ -1721,6 +1721,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
             Process = 2,
             Path = 1,
             Face = 2,
+            NativeProcess = 2,
             Quantity = 1,
           }
         );
@@ -2022,6 +2023,119 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
       await Assert
         .That(jobLog.MostRecentLogEntryForForeignID(load.ForeignID).Material.Single().MaterialID)
         .IsEqualTo(material);
+    }
+
+    [Test]
+    public async Task SplitFixtureSubgroupKeepsItsIdentityWhenAnotherFaceIsUnaccounted()
+    {
+      AddTestJob("split-job", "split-part", [Process(), Process()]);
+      AddTestJob("combined-job", "combined-part", [Process(), Process()]);
+      var schedules = (List<MazakScheduleRow>)mazakData.Schedules;
+      schedules[0] = schedules[0] with { Comment = "split-job-2-1-InsightS" };
+      AddTestPartPrograms(schedules[0].Id, true, ["100"]);
+      var installedProcess = mazakData.Parts.Single().Processes;
+      installedProcess[0] = installedProcess[0] with { Fixture = "F:1:1:3" };
+      var split = jobLog.AllocateMaterialID("split-job", "split-part", 2);
+      var combined = jobLog.AllocateMaterialID("combined-job", "combined-part", 2);
+      var time = DateTime.UtcNow.AddHours(-1);
+      var splitLoad = LoadEndEvent(time, "split-part") with { ForeignID = "LG001" };
+      var combinedLoad = LoadEndEvent(time, "combined-part", process: 2) with
+      {
+        ForeignID = "LG002",
+      };
+      mazakCfg = mazakCfg with
+      {
+        ExactLoadUnloadStations = [1],
+        ResolveLoadUnloadTransaction = (_, context) =>
+        {
+          var splitFace = context.Loads.Single(face => face.JobUnique == "split-job");
+          splitFace.NativeProcess.ShouldBe(1);
+          splitFace.Process.ShouldBe(2);
+          splitFace.Face.ShouldBe(3);
+          var resolved = ExactLoad(splitLoad.ForeignID, split);
+          return resolved with
+          {
+            MaterialForLoads = resolved.MaterialForLoads.Add(
+              combinedLoad.ForeignID,
+              new MazakResolvedLoad { MaterialIds = [combined] }
+            ),
+          };
+        },
+      };
+      TranslateChunk(splitLoad, combinedLoad, FollowingEvent(time));
+      await Assert.That(LogForForeignID("LG001").Single().Material.Single().Face).IsEqualTo(3);
+
+      var splitStart = splitLoad with
+      {
+        Code = LogCode.MachineCycleStart,
+        ForeignID = "LG004",
+        TimeUTC = time.AddMinutes(2),
+        Program = "100",
+      };
+      var splitEnd = splitStart with
+      {
+        Code = LogCode.MachineCycleEnd,
+        ForeignID = "LG005",
+        TimeUTC = time.AddMinutes(3),
+      };
+      var failedUnload = combinedLoad with
+      {
+        Code = LogCode.UnloadEnd,
+        ForeignID = "LG006",
+        TimeUTC = time.AddMinutes(4),
+      };
+      mazakCfg = mazakCfg with { ResolveLoadUnloadTransaction = null };
+      TranslateChunk(
+        splitStart,
+        splitEnd,
+        failedUnload,
+        FollowingEvent(failedUnload.TimeUTC) with
+        {
+          ForeignID = "LG007",
+        }
+      );
+      await Assert.That(RecordedDiscrepancy("LG006").AffectedFaces).IsEquivalentTo([2]);
+
+      // A new translator reads the committed discrepancy. The split job's process-2
+      // machining still belongs to subgroup 3, independent of the combined process-2 face.
+      var trackedEnd = splitEnd with { ForeignID = "LG009", TimeUTC = time.AddMinutes(6) };
+      TranslateChunk(
+        splitStart with
+        {
+          ForeignID = "LG008",
+          TimeUTC = time.AddMinutes(5),
+        },
+        trackedEnd,
+        splitEnd with
+        {
+          ForeignID = "LG010",
+          TimeUTC = time.AddMinutes(7),
+          FullPartName = combinedLoad.FullPartName,
+          JobPartName = combinedLoad.JobPartName,
+          Process = 2,
+        }
+      );
+      var material = LogForForeignID("LG009").Single().Material.Single();
+      await Assert.That(material.MaterialID).IsEqualTo(split);
+      await Assert.That(material.Face).IsEqualTo(3);
+      await Assert.That(LogForForeignID("LG010").Single().Material).IsEmpty();
+
+      var failedSplitUnload = splitLoad with
+      {
+        Code = LogCode.UnloadEnd,
+        ForeignID = "LG011",
+        TimeUTC = time.AddMinutes(8),
+      };
+      TranslateChunk(
+        failedSplitUnload,
+        FollowingEvent(failedSplitUnload.TimeUTC) with
+        {
+          ForeignID = "LG012",
+        }
+      );
+      var discrepancy = RecordedDiscrepancy("LG011");
+      await Assert.That(discrepancy.AffectedFaces).IsEquivalentTo([3]);
+      await Assert.That(discrepancy.Transfers.Single().Process).IsEqualTo(1);
     }
 
     [Test]
