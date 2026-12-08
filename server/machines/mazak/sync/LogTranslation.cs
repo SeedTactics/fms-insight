@@ -1,4 +1,4 @@
-/* Copyright (c) 2024, John Lenz
+/* Copyright (c) 2026, John Lenz
 
 All rights reserved.
 
@@ -77,6 +77,17 @@ namespace MazakMachineInterface
       this.closeTrailingLoadUnload = closeTrailingLoadUnload;
     }
 
+    // Translate controller events in order. Each call starts with fresh translation state.
+    // Processing has four possible outcomes:
+    //   - Complete: all available events have been processed.
+    //   - Recent machine event: wait for updated tool measurements.
+    //   - Trailing load/unload group: wait for the completed visit, reporting any
+    //     faces that require exact material resolution.
+    //   - Exception: abort the synchronization pass and retry from the committed
+    //     CSV watermark.
+    //
+    // The result reports whether pallet reconciliation changed the repository.
+    // MazakSync owns the synchronization lifecycle, watermark, and CSV acknowledgment.
     public static HandleEventResult HandleEvents(
       IRepository repo,
       MazakAllDataAndLogs mazakData,
@@ -99,7 +110,8 @@ namespace MazakMachineInterface
         closeTrailingLoadUnload: null
       );
 
-    internal static HandleEventResult HandleEvents(
+    // A caller supplying the trailing-group predicate must confirm that the group is complete.
+    public static HandleEventResult HandleEvents(
       IRepository repo,
       MazakAllDataAndLogs mazakData,
       string machGroupName,
@@ -148,7 +160,6 @@ namespace MazakMachineInterface
       public required bool StoppedBecauseRecentMachineEvent { get; init; }
       public required int? PalletWithMostRecentEventAsLoadUnloadEnd { get; init; }
       internal ImmutableHashSet<int> PendingExactFaces { get; init; } = [];
-      public ImmutableList<MazakUnaccountedVisit> UnaccountedVisits { get; init; } = [];
       public required bool PalletStatusChanged { get; init; }
     }
 
@@ -264,7 +275,6 @@ namespace MazakMachineInterface
       var stoppedFromMcEvt = false;
       int? palForFinalEvts = null;
       ImmutableHashSet<int> pendingExactFaces = [];
-      var unaccounted = ImmutableList.CreateBuilder<MazakUnaccountedVisit>();
       foreach (var e in ChunkLulEvents(mazakData.Logs, closeTrailingLoadUnload))
       {
         if (e.PalletForFinalLULEvents is { } pendingPallet)
@@ -318,7 +328,6 @@ namespace MazakMachineInterface
               Reason = reason,
             };
             visit.Record(repo);
-            unaccounted.Add(visit);
             continue;
           }
         }
@@ -362,7 +371,6 @@ namespace MazakMachineInterface
         StoppedBecauseRecentMachineEvent = stoppedFromMcEvt,
         PalletWithMostRecentEventAsLoadUnloadEnd = palForFinalEvts,
         PendingExactFaces = pendingExactFaces,
-        UnaccountedVisits = unaccounted.ToImmutable(),
         PalletStatusChanged = palStChanged,
       };
     }

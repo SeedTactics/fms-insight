@@ -53,7 +53,6 @@ public record MazakState : ICellState
   // alongside AllData when rebuilding status against newer repository facts without replaying logs.
   public int? PalletWithUnprocessedUnloads { get; init; }
   internal ImmutableHashSet<int> PendingExactFaces { get; init; } = [];
-  public ImmutableList<MazakUnaccountedVisit> UnaccountedVisits { get; init; } = [];
   internal string? MachineGroupName { get; init; }
   internal ImmutableList<CurrentStatusAlarm> IngestionDiagnostics { get; init; } = [];
 }
@@ -420,7 +419,7 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       is { } rawPallet
       ? mazakConfig.TranslatePalletNumber(rawPallet)
       : (int?)null;
-    var diagnostics = evtResults.UnaccountedVisits.Select(visit => visit.Alarm()).ToImmutableList();
+    ImmutableList<CurrentStatusAlarm> diagnostics = [];
     if (lastToolReadFailed)
       diagnostics = diagnostics.Add(
         new CurrentStatusAlarm
@@ -462,7 +461,6 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
         AllData = mazakData,
         PalletWithUnprocessedUnloads = palletWithUnprocessedUnloads,
         PendingExactFaces = evtResults.PendingExactFaces,
-        UnaccountedVisits = evtResults.UnaccountedVisits,
         MachineGroupName = machineGroupName,
         IngestionDiagnostics = diagnostics,
       },

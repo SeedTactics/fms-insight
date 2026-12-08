@@ -232,7 +232,7 @@ public sealed partial class MazakAcquisitionSpec
     {
       await AssertUntouchedFaceAndQueue(state.CurrentStatus);
       await Assert.That(state.CurrentStatus.Alarms).DoesNotContain(queueAlarm.Message);
-      var blocked = state.UnaccountedVisits.Single();
+      var blocked = MazakUnaccountedVisit.ReadForPallet(cell.Repository, pallet).Single();
       await Assert.That(blocked.Controller).IsEqualTo("west");
       await Assert.That(blocked.LoadStation).IsEqualTo(21);
       await Assert.That(blocked.Pallet).IsEqualTo(pallet);
