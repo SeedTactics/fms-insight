@@ -252,13 +252,14 @@ namespace MazakMachineInterface
     private int PalletFace(LogEntry entry) => PalletFace(entry, out _);
 
     private int PalletFace(LogEntry entry, out MazakPart.MazakCommentInfo comment) =>
-      PalletFace(mazakData, entry, GetJob, out comment);
+      PalletFace(mazakData, entry, GetJob, out comment, out _);
 
     private static int PalletFace(
       MazakAllData data,
       LogEntry entry,
       Func<string, Job> job,
-      out MazakPart.MazakCommentInfo comment
+      out MazakPart.MazakCommentInfo comment,
+      out Job splitJob
     )
     {
       var schedule = data.Schedules.FirstOrDefault(s =>
@@ -266,23 +267,49 @@ namespace MazakMachineInterface
       );
       var part = data.Parts?.FirstOrDefault(p => p.PartName == entry.FullPartName);
       comment = MazakPart.ParseCommentInfo(schedule?.Comment ?? part?.Comment);
-      return MazakPart.PalletFace(
-        comment,
-        entry.Process,
-        part,
-        comment.IsSplit ? job(comment.Unique) : null
-      );
+      splitJob = comment.IsSplit ? job(comment.Unique) : null;
+      return MazakPart.PalletFace(comment, entry.Process, part, splitJob);
     }
+
+    // A split load without a queue relies on the handoff to establish material identity.
+    private static bool RequiresRouteResolution(
+      LogEntry entry,
+      int face,
+      MazakPart.MazakCommentInfo comment,
+      Job splitJob
+    ) =>
+      face == 0
+      || (
+        entry.Code == LogCode.LoadEnd
+        && comment.IsSplit
+        && comment.FmsProcess > 1
+        && string.IsNullOrEmpty(
+          splitJob
+            ?.Processes.ElementAtOrDefault(comment.FmsProcess - 1)
+            ?.Paths.FirstOrDefault()
+            ?.InputQueue
+        )
+      );
 
     private static ImmutableHashSet<int> ExactFaces(
       MazakConfig config,
+      MazakAllData data,
       IEnumerable<LogEntry> transfers,
-      Func<LogEntry, int> palletFace
-    ) =>
-      transfers
-        .Where(e => e.Pallet > 0 && RequiresExactResolution(config, e))
-        .Select(palletFace)
-        .ToImmutableHashSet();
+      Func<string, Job> job
+    )
+    {
+      var faces = ImmutableHashSet.CreateBuilder<int>();
+      foreach (var e in transfers.Where(e => e.Pallet > 0))
+      {
+        var face = PalletFace(data, e, job, out var comment, out var splitJob);
+        if (
+          RequiresExactResolution(config, e)
+          || e.Process > 0 && RequiresRouteResolution(e, face, comment, splitJob)
+        )
+          faces.Add(face);
+      }
+      return faces.ToImmutable();
+    }
 
     internal static ImmutableHashSet<int> TrailingExactFaces(
       MazakConfig config,
@@ -290,11 +317,10 @@ namespace MazakMachineInterface
       IRepository repository,
       int rawPallet
     ) =>
-      !config.ExactLoadUnloadStations.IsEmpty
-      && ChunkLulEvents(data.Logs).LastOrDefault()
+      ChunkLulEvents(data.Logs).LastOrDefault()
         is { PalletForFinalLULEvents: { } pending, LulEndChunk: { } transfers }
       && pending == rawPallet
-        ? ExactFaces(config, transfers, e => PalletFace(data, e, repository.LoadJob, out _))
+        ? ExactFaces(config, data, transfers, repository.LoadJob)
         : [];
 
     private HandleEventResult Process()
@@ -307,7 +333,7 @@ namespace MazakMachineInterface
         if (e.PalletForFinalLULEvents is { } pendingPallet)
         {
           palForFinalEvts = pendingPallet;
-          pendingExactFaces = ExactFaces(mazakConfig, e.LulEndChunk, PalletFace);
+          pendingExactFaces = ExactFaces(mazakConfig, mazakData, e.LulEndChunk, GetJob);
           break;
         }
         else if (e.LulEndChunk != null)
@@ -413,26 +439,15 @@ namespace MazakMachineInterface
       var faces = ImmutableHashSet.CreateBuilder<int>();
       foreach (var e in es)
       {
-        faces.Add(PalletFace(e, out var comment));
-        if (e.Code != LogCode.LoadEnd)
-          continue;
-
-        if (comment.IsSplit && comment.FmsProcess > 1)
-        {
-          // Each split schedule runs a separate visit. Without a queue, only the resolver
-          // knows which pieces the handoff delivered to this later process.
-          var process = GetJob(comment.Unique)
-            ?.Processes.ElementAtOrDefault(comment.FmsProcess - 1);
-          requiresResolution |= string.IsNullOrEmpty(process?.Paths.FirstOrDefault()?.InputQueue);
-        }
-        else if (!comment.IsSplit && e.Process > 1)
-        {
+        var face = PalletFace(mazakData, e, GetJob, out var comment, out var splitJob);
+        faces.Add(face);
+        requiresResolution |= RequiresRouteResolution(e, face, comment, splitJob);
+        if (!comment.IsSplit && e.Code == LogCode.LoadEnd && e.Process > 1)
           faces.Add(e.Process - 1);
-        }
       }
       var unknownFaces = MazakMaterialHistory.UnaccountedFaces(repo, pallet, faces);
       // Ordinary selection could turn a discrepancy into a guessed manufacturing receipt.
-      requiresResolution |= faces.Contains(0) || unknownFaces.Keys.Any(faces.Contains);
+      requiresResolution |= unknownFaces.Keys.Any(faces.Contains);
 
       if (mazakConfig.ResolveLoadUnloadTransaction is { } resolve)
       {

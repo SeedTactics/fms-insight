@@ -448,6 +448,149 @@ public sealed partial class MazakAcquisitionSpec
     }
   }
 
+  [Test]
+  public async Task PendingSplitHandoffKeepsVerifiedMaterialOnAnotherSubgroup()
+  {
+    using var cell = new Cell();
+    var (data, jobs) = QueueProjectionFixture(cell.Repository);
+    var assignment = data.PalletSubStatuses.Single();
+    var pallet = assignment.PalletNumber;
+    var schedule = data.Schedules.Single(s => s.Id == assignment.ScheduleID);
+    var job = jobs.Jobs.Single(j => j.UniqueStr == MazakPart.UniqueFromComment(schedule.Comment));
+    var inputQueue = job.Processes[0].Paths[0].InputQueue!;
+    const int splitFace = 3;
+    var handoffJob = job with
+    {
+      UniqueStr = "handoff-job",
+      PartName = "handoff",
+      Processes = job
+        .Processes.Select(process =>
+          process with
+          {
+            Paths =
+            [
+              process.Paths[0] with
+              {
+                InputQueue = null,
+                Fixture = "handoff-fixture",
+                Face = splitFace,
+              },
+            ],
+          }
+        )
+        .ToImmutableList(),
+    };
+    cell.Repository.AddJobs(
+      new NewJobs { ScheduleId = "handoff-schedule", Jobs = [handoffJob] },
+      null,
+      addAsCopiedToSystem: true
+    );
+    var handoffSchedule = schedule with
+    {
+      Id = 999,
+      PartName = "handoff:0:1:2",
+      Comment = "handoff-job-2-1-InsightS",
+      Processes = [schedule.Processes.First()],
+    };
+    var installedPart = data.Parts.First(p => p.PartName == schedule.PartName);
+    var handoffPart = installedPart with
+    {
+      PartName = handoffSchedule.PartName,
+      Comment = handoffSchedule.Comment,
+      Processes = [installedPart.Processes.First() with { ProcessNumber = 1, Fixture = "F:0:1:3" }],
+    };
+    var verified = cell.Repository.AllocateMaterialID(
+      job.UniqueStr,
+      job.PartName,
+      job.Processes.Count
+    );
+    var queued = cell.Repository.AllocateMaterialID(
+      job.UniqueStr,
+      job.PartName,
+      job.Processes.Count
+    );
+    cell.Repository.RecordAddMaterialToQueue(queued, 0, inputQueue, -1, null, "SetByOperator");
+    cell.Repository.RecordLoadUnloadComplete(
+      toLoad:
+      [
+        new MaterialToLoadOntoFace
+        {
+          MaterialIDs = [verified],
+          Process = 1,
+          Path = 1,
+          FaceNum = 1,
+          ActiveOperationTime = TimeSpan.Zero,
+        },
+      ],
+      previouslyLoaded: [],
+      toUnload: [],
+      previouslyUnloaded: [],
+      lulNum: 1,
+      pallet: pallet,
+      totalElapsed: TimeSpan.Zero,
+      timeUTC: cell.Start.TimeUTC.AddMinutes(-1),
+      externalQueues: ImmutableDictionary<string, string>.Empty
+    );
+
+    cell.Data = data with
+    {
+      Parts = data.Parts.Append(handoffPart),
+      Schedules = data.Schedules.Append(handoffSchedule),
+      PalletSubStatuses =
+      [
+        assignment,
+        assignment with
+        {
+          ScheduleID = handoffSchedule.Id,
+          FixQuantity = 1,
+        },
+      ],
+      PalletPositions = [new() { PalletNumber = pallet, PalletPosition = "LS011" }],
+      LoadActions = [],
+      Logs =
+      [
+        cell.Start with
+        {
+          Code = LogCode.LoadEnd,
+          Pallet = pallet,
+          FullPartName = handoffPart.PartName,
+          JobPartName = handoffJob.PartName,
+          FixedQuantity = 1,
+        },
+      ],
+    };
+    var settings = new FMSSettings();
+    settings.Queues[inputQueue] = new QueueInfo();
+    using var sync = new MazakSync(cell.Native, settings, cell.Config, cell.Clock);
+    var state = sync.ReconcileCellState(cell.Repository, sync.AcquireCellState("")).State;
+    await Assert.That(state.PalletWithUnprocessedUnloads).IsEqualTo(pallet);
+    await Check(state.CurrentStatus);
+    await Check(sync.RebuildCurrentStatus(cell.Repository, state));
+    await Check(
+      BuildCurrentStatus.Build(
+        cell.Repository,
+        settings,
+        cell.Config,
+        cell.Data,
+        "MC",
+        pallet,
+        cell.Clock.Now.UtcDateTime
+      )
+    );
+
+    async Task Check(CurrentStatus status)
+    {
+      var onPallet = status.Material.Where(m => m.Location.PalletNum == pallet).ToImmutableList();
+      await Assert.That(onPallet.Single(m => m.Location.Face == 1).MaterialID).IsEqualTo(verified);
+      await Assert
+        .That(onPallet.Single(m => m.Location.Face == splitFace).MaterialID)
+        .IsEqualTo(-1L);
+      await Assert
+        .That(status.Material.Single(m => m.MaterialID == queued).Location.Type)
+        .IsEqualTo(InProcessMaterialLocation.LocType.InQueue);
+    }
+  }
+
   private static (MazakAllDataAndLogs Data, NewJobs Jobs) QueueProjectionFixture(
     IRepository repository
   )
