@@ -59,6 +59,7 @@ namespace BlackMaple.MachineFramework
     [JsonPropertyName("numproc")]
     public required int NumProcesses { get; init; }
 
+    // A discriminator for the material’s subposition on the pallet, such as a fixture subgroup.
     [JsonPropertyName("face")]
     public required int Face { get; init; }
 

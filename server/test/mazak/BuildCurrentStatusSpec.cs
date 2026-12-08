@@ -2947,7 +2947,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
               {
                 PartName = "SP3LoadPart:1:3:3",
                 ProcessNumber = 1,
-                Fixture = "FixC",
+                Fixture = "F:1:3:4",
                 MainProgram = "sp3load-p3",
                 FixLDS = "1",
                 RemoveLDS = "1",
@@ -3084,7 +3084,8 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
         .That(loadMaterial[0].Action.Type)
         .IsEqualTo(InProcessMaterialAction.ActionType.Loading);
       await Assert.That(loadMaterial[0].Action.ProcessAfterLoad).IsEqualTo(3);
-      await Assert.That(loadMaterial[0].Action.LoadOntoFace).IsEqualTo(3);
+      await Assert.That(loadMaterial[0].Location.Face).IsEqualTo(4);
+      await Assert.That(loadMaterial[0].Action.LoadOntoFace).IsEqualTo(4);
     }
   }
 }

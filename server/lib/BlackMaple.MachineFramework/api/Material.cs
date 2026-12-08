@@ -202,6 +202,9 @@ namespace BlackMaple.MachineFramework
 
     public string? Serial { get; init; }
 
+    /// <summary>Whether this material ID was allocated for a load with unknown identity.</summary>
+    public bool Unidentified { get; init; }
+
     public ImmutableDictionary<int, int>? Paths { get; init; } // key is process, value is path
   }
 

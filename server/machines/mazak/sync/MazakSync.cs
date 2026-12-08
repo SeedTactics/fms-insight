@@ -49,9 +49,12 @@ public record MazakState : ICellState
   public required CurrentStatus CurrentStatus { get; init; }
   public required MazakAllDataAndLogs AllData { get; init; }
 
-  // Insight pallet number whose final load/unload batch is incomplete. Retain this context
+  // Insight pallet number of the trailing load/unload group. Retain this context
   // alongside AllData when rebuilding status against newer repository facts without replaying logs.
   public int? PalletWithUnprocessedUnloads { get; init; }
+  internal ImmutableHashSet<int> PendingExactFaces { get; init; } = [];
+  internal string? MachineGroupName { get; init; }
+  internal ImmutableList<CurrentStatusAlarm> IngestionDiagnostics { get; init; } = [];
 }
 
 // Acquisition owns no repository connection. Its interval describes observation provenance,
@@ -68,6 +71,7 @@ public sealed record MazakAcquisition
   // Null means unobserved; an empty list means a successful observation of no tools.
   public required ImmutableList<ToolPocketRow>? Tools { get; init; }
   public bool ToolReadFailed { get; init; }
+  internal (long Started, long Completed)? CsvScan { get; init; }
 }
 
 // Retain this receipt across acknowledgment failure. Its watermark is captured at reconciliation,
@@ -103,6 +107,10 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
   private bool lastToolReadFailed;
   private ImmutableList<CurrentStatusAlarm> ingestionDiagnostics = [];
 
+  private sealed record TrailingCsvGroup(long FirstObserved, ImmutableList<LogEntry> Entries);
+
+  private TrailingCsvGroup? trailingCsvGroup;
+
   public MazakSync(IMazakDB mazakDb, FMSSettings settings, MazakConfig mazakConfig)
     : this(mazakDb, settings, mazakConfig, TimeProvider.System) { }
 
@@ -117,6 +125,30 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
     this.settings = settings;
     this.mazakConfig = mazakConfig;
     this.timeProvider = timeProvider;
+    bool HasLoadStation(int station) =>
+      station > 0 && (mazakConfig.LoadStationNumbers?.Contains(station) ?? true);
+    if (mazakConfig.ExactLoadUnloadStations.Any(station => !HasLoadStation(station)))
+      throw new ArgumentException(
+        "Exact load/unload stations must use mapped Insight load station numbers.",
+        nameof(mazakConfig)
+      );
+    if (
+      !mazakConfig.ExactLoadUnloadStations.IsEmpty
+      && mazakConfig.ResolveLoadUnloadTransaction is null
+    )
+      throw new ArgumentException(
+        "Exact load/unload stations need a resolver.",
+        nameof(mazakConfig)
+      );
+    if (
+      mazakConfig.TrailingLoadUnloadQuietPeriods.Any(p =>
+        !HasLoadStation(p.Key) || p.Value <= TimeSpan.Zero
+      )
+    )
+      throw new ArgumentException(
+        "CSV quiet periods require a mapped Insight load station and positive interval.",
+        nameof(mazakConfig)
+      );
     mazakDB.OnNewEvent += RaiseNewCellState;
   }
 
@@ -245,6 +277,9 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
   {
     ArgumentNullException.ThrowIfNull(afterLogId);
     var started = timeProvider.GetUtcNow().UtcDateTime;
+    var scanStarted = mazakConfig.TrailingLoadUnloadQuietPeriods.IsEmpty
+      ? (long?)null
+      : timeProvider.GetTimestamp();
     var data = mazakDB.LoadAllDataAndLogs(afterLogId);
     data = data with
     {
@@ -277,6 +312,9 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       Fixtures = data.Fixtures?.ToImmutableList(),
     };
     var dataLoaded = timeProvider.GetUtcNow().UtcDateTime;
+    var csvScan = scanStarted is { } timestamp
+      ? (timestamp, timeProvider.GetTimestamp())
+      : ((long, long)?)null;
     ImmutableList<ToolPocketRow>? tools = null;
     var toolReadFailed = false;
     if (data.Logs.Any(e => LogTranslation.NeedsToolSnapshot(e, dataLoaded)))
@@ -300,6 +338,7 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       Data = data,
       Tools = tools,
       ToolReadFailed = toolReadFailed,
+      CsvScan = csvScan,
     };
   }
 
@@ -324,6 +363,8 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
         .Data.Logs.Where(entry => StringComparer.Ordinal.Compare(entry.ForeignID, committed) > 0)
         .ToImmutableList(),
     };
+    var previousGroup = trailingCsvGroup;
+    trailingCsvGroup = null;
     var evtResults = LogTranslation.HandleEvents(
       db,
       mazakData,
@@ -345,28 +386,40 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
       },
       mazakConfig: mazakConfig,
       tools: acquisition.Tools,
-      observationTimeUtc: acquisition.DataLoadedAtUtc
+      observationTimeUtc: acquisition.DataLoadedAtUtc,
+      closeTrailingLoadUnload: mazakConfig.TrailingLoadUnloadQuietPeriods.IsEmpty
+        ? null
+        : ConfirmTrailingGroup
     );
+
+    bool ConfirmTrailingGroup(IReadOnlyList<LogEntry> entries)
+    {
+      var rawStation = entries[0].StationNumber;
+      if (
+        acquisition.CsvScan is not { } scan
+        || rawStation <= 0
+        || mazakConfig.LoadStationNumbers is { } stations && rawStation > stations.Count
+        || !mazakConfig.TrailingLoadUnloadQuietPeriods.TryGetValue(
+          mazakConfig.TranslateLoadStationNumber(rawStation),
+          out var quietPeriod
+        )
+        || entries.Any(e => e.StationNumber != rawStation)
+      )
+        return false;
+      if (previousGroup is null || !previousGroup.Entries.SequenceEqual(entries))
+      {
+        trailingCsvGroup = new(scan.Completed, entries.ToImmutableList());
+        return false;
+      }
+      trailingCsvGroup = previousGroup;
+      return timeProvider.GetElapsedTime(previousGroup.FirstObserved, scan.Started) >= quietPeriod;
+    }
 
     var palletWithUnprocessedUnloads = evtResults.PalletWithMostRecentEventAsLoadUnloadEnd
       is { } rawPallet
       ? mazakConfig.TranslatePalletNumber(rawPallet)
       : (int?)null;
-    var st = BuildCurrentStatus.Build(
-      db,
-      settings,
-      mazakConfig,
-      mazakData,
-      machineGroupName: machineGroupName,
-      palletWithUnprocessedUnloads,
-      acquisition.StartedAtUtc
-    );
-
-    if (mazakConfig != null && mazakConfig.AdjustCurrentStatus != null)
-    {
-      st = mazakConfig.AdjustCurrentStatus(db, st);
-    }
-    var diagnostics = ImmutableList<CurrentStatusAlarm>.Empty;
+    ImmutableList<CurrentStatusAlarm> diagnostics = [];
     if (lastToolReadFailed)
       diagnostics = diagnostics.Add(
         new CurrentStatusAlarm
@@ -378,8 +431,15 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
         }
       );
 
-    foreach (var diagnostic in diagnostics)
-      st = st.AddAlarm(diagnostic);
+    var status = ProjectStatus(
+      db,
+      mazakData,
+      machineGroupName,
+      palletWithUnprocessedUnloads,
+      evtResults.PendingExactFaces,
+      acquisition.StartedAtUtc,
+      diagnostics
+    );
     var result = new MazakReconciliation
     {
       CommittedLogWatermark = CaptureLogWatermark(db),
@@ -397,13 +457,60 @@ public sealed class MazakSync : ISynchronizeCellState<MazakState>, INotifyMazakL
         StoppedBecauseRecentLogEvent =
           evtResults.StoppedBecauseRecentMachineEvent
           || evtResults.PalletWithMostRecentEventAsLoadUnloadEnd.HasValue,
-        CurrentStatus = st,
+        CurrentStatus = status,
         AllData = mazakData,
         PalletWithUnprocessedUnloads = palletWithUnprocessedUnloads,
+        PendingExactFaces = evtResults.PendingExactFaces,
+        MachineGroupName = machineGroupName,
+        IngestionDiagnostics = diagnostics,
       },
     };
     ingestionDiagnostics = diagnostics;
     return result;
+  }
+
+  // Retain the acquisition's time, machine group, and ingestion diagnostics while applying
+  // current repository facts and re-running the status adjustment.
+  public CurrentStatus RebuildCurrentStatus(
+    IRepository db,
+    MazakState state,
+    string? machineGroupName = null
+  ) =>
+    ProjectStatus(
+      db,
+      state.AllData,
+      machineGroupName ?? state.MachineGroupName ?? BuildCurrentStatus.FindMachineGroupName(db),
+      state.PalletWithUnprocessedUnloads,
+      state.PendingExactFaces,
+      state.CurrentStatus.TimeOfCurrentStatusUTC,
+      state.IngestionDiagnostics
+    );
+
+  private CurrentStatus ProjectStatus(
+    IRepository db,
+    MazakAllData data,
+    string machineGroupName,
+    int? pendingPallet,
+    ImmutableHashSet<int> pendingExactFaces,
+    DateTime observedAtUtc,
+    ImmutableList<CurrentStatusAlarm> diagnostics
+  )
+  {
+    var status = BuildCurrentStatus.Build(
+      db,
+      settings,
+      mazakConfig,
+      data,
+      machineGroupName,
+      pendingPallet,
+      pendingExactFaces,
+      observedAtUtc
+    );
+    status = mazakConfig.AdjustCurrentStatus?.Invoke(db, status) ?? status;
+    foreach (var diagnostic in diagnostics)
+      if (status.AlarmDetails?.Contains(diagnostic) != true)
+        status = status.AddAlarm(diagnostic);
+    return status;
   }
 
   // Call outside the repository/mutation owner, using its captured progress even if isolated

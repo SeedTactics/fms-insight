@@ -146,7 +146,7 @@ public sealed partial class MazakAcquisitionSpec
   [Test]
   [Arguments(false)]
   [Arguments(true)]
-  public async Task IsolatedEventFailureAllowsLaterEvidenceAndStatusToContinue(bool staged)
+  public async Task RepositoryFailureHoldsLaterEventsUntilTheNextSuccessfulPoll(bool staged)
   {
     using var cell = new Cell();
     var earlier = cell.Start with
@@ -167,46 +167,34 @@ public sealed partial class MazakAcquisitionSpec
     sql.CommandText =
       $"CREATE TRIGGER reject_event BEFORE INSERT ON stations WHEN NEW.ForeignID='{cell.Start.ForeignID}' BEGIN SELECT RAISE(ABORT,'event commit failed'); END";
     sql.ExecuteNonQuery();
-    MazakState Poll()
+    MazakState Poll(MazakSync sync)
     {
-      if (staged)
-      {
-        var acquired = cell.Sync.AcquireCellState(cell.Sync.CaptureLogWatermark(cell.Repository));
-        var result = cell.Sync.ReconcileCellState(cell.Repository, acquired);
-        cell.Sync.AcknowledgeLogs(result);
-        return result.State;
-      }
-      else
-        return cell.Sync.CalculateCellState(cell.Repository);
+      if (!staged)
+        return sync.CalculateCellState(cell.Repository);
+
+      var acquired = sync.AcquireCellState(sync.CaptureLogWatermark(cell.Repository));
+      var result = sync.ReconcileCellState(cell.Repository, acquired);
+      sync.AcknowledgeLogs(result);
+      return result.State;
     }
-    var state = Poll();
-    await Assert.That(state.CurrentStatus.Jobs).IsEmpty();
-    await Assert
-      .That(state.CurrentStatus.TimeOfCurrentStatusUTC)
-      .IsEqualTo(cell.Clock.Now.UtcDateTime);
-    await Assert
-      .That(cell.Repository.GetRecentLog(0).Count(e => e.LogType == LogType.MachineCycle))
-      .IsEqualTo(0);
-    await Assert
-      .That(cell.Repository.GetRecentLog(0).Count(e => e.LogType == LogType.LoadUnloadCycle))
-      .IsEqualTo(2);
-    await Assert.That(cell.Sync.CaptureLogWatermark(cell.Repository)).IsEqualTo(cell.End.ForeignID);
-    cell.Native.Received(1).DeleteLogs(cell.End.ForeignID);
+
+    await Assert.That(() => Poll(cell.Sync)).Throws<SqliteException>();
+    await Assert.That(cell.Sync.CaptureLogWatermark(cell.Repository)).IsEqualTo(earlier.ForeignID);
     var committed = cell.Repository.GetRecentLog(0).ToImmutableList();
-    Poll(); // A persistent bad record cannot prevent repeated fresh status construction.
+    await Assert.That(() => Poll(cell.Sync)).Throws<SqliteException>();
     await Assert.That(cell.Repository.GetRecentLog(0)).IsEquivalentTo(committed);
+    cell.Native.DidNotReceiveWithAnyArgs().DeleteLogs("");
+
     sql.CommandText = "DROP TRIGGER reject_event";
     sql.ExecuteNonQuery();
-    var next = cell.Start with { ForeignID = "LG20261105-120000-003.csv" };
-    cell.Data = cell.Data with { Logs = cell.Data.Logs.Append(next).ToImmutableList() };
-    Poll();
-    await Assert
-      .That(cell.Repository.GetRecentLog(0).Count(e => e.LogType == LogType.MachineCycle))
-      .IsEqualTo(1);
-    await Assert
-      .That(cell.Repository.GetRecentLog(0).Count(e => e.LogType == LogType.LoadUnloadCycle))
-      .IsEqualTo(2);
-    cell.Native.Received(1).DeleteLogs(next.ForeignID);
+    using var resumed = cell.NewSynchronizer();
+    var state = Poll(resumed);
+    await Assert.That(state.CurrentStatus.TimeOfCurrentStatusUTC).IsEqualTo(cell.Clock.Now.UtcDateTime);
+    var start = cell.Repository.GetLogEntriesForForeignID(cell.Start.ForeignID).Single();
+    var end = cell.Repository.GetLogEntriesForForeignID(cell.End.ForeignID).Single();
+    await Assert.That(start.LogType).IsEqualTo(LogType.MachineCycle);
+    await Assert.That(start.Counter).IsLessThan(end.Counter);
+    cell.Native.Received(1).DeleteLogs(cell.End.ForeignID);
   }
 
   [Test]
@@ -344,6 +332,12 @@ public sealed partial class MazakAcquisitionSpec
         recovered.CurrentStatus.AlarmDetails?.Any(a => a.Code == "mazak-tools-unavailable") == true
       )
       .IsFalse();
+    var rebuilt = cell.Sync.RebuildCurrentStatus(cell.Repository, failed);
+    var toolAlarm = failed.CurrentStatus.AlarmDetails!.Single(a =>
+      a.Code == "mazak-tools-unavailable"
+    );
+    await Assert.That(rebuilt.AlarmDetails).Contains(toolAlarm);
+    await Assert.That(rebuilt.Alarms).Contains(toolAlarm.Message);
     await Assert
       .That(cell.Repository.GetRecentLog(0).Count(e => e.LogType == LogType.MachineCycle))
       .IsEqualTo(2);
@@ -696,6 +690,10 @@ public sealed partial class MazakAcquisitionSpec
     public DateTimeOffset Now { get; set; } = new(2026, 11, 5, 12, 0, 0, TimeSpan.Zero);
 
     public override DateTimeOffset GetUtcNow() => Now;
+
+    public override long GetTimestamp() => Now.UtcTicks;
+
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
   }
 
   private sealed class Cell : IDisposable

@@ -60,6 +60,37 @@ namespace MazakMachineInterface
       }
     }
 
+    internal static int PalletFace(
+      MazakCommentInfo comment,
+      int nativeProcess,
+      MazakPartRow part,
+      Job job
+    )
+    {
+      if (nativeProcess <= 0)
+        return 0;
+      if (!comment.IsSplit)
+        return nativeProcess;
+
+      // Insight-generated fixture names end in the physical subgroup.
+      var fixture = part?.Processes.FirstOrDefault(p => p.ProcessNumber == nativeProcess)?.Fixture;
+      if (
+        fixture?.StartsWith("F:", StringComparison.Ordinal) == true
+        && int.TryParse(fixture.AsSpan(fixture.LastIndexOf(':') + 1), out var subgroup)
+        && subgroup > 0
+      )
+        return subgroup;
+      if (
+        job is not null
+        && comment.FmsProcess > 0
+        && comment.FmsProcess <= job.Processes.Count
+        && job.Processes[comment.FmsProcess - 1].Paths.FirstOrDefault() is { Face: > 0 } path
+        && !string.IsNullOrWhiteSpace(path.Fixture)
+      )
+        return path.Face.Value;
+      return 0;
+    }
+
     /*
       Mazak parts and schedules use two different comment formats to identify the unique:
 
@@ -1004,6 +1035,20 @@ namespace MazakMachineInterface
 
       if (IsSplitScheduleJob(part))
       {
+        var missingFixtureProcesses = Enumerable
+          .Range(1, part.Processes.Count)
+          .Where(proc =>
+            part.Processes[proc - 1]
+              .Paths.Any(path => string.IsNullOrWhiteSpace(path.Fixture) || path.Face is not > 0)
+          )
+          .ToList();
+        if (missingFixtureProcesses.Count > 0)
+        {
+          errs.Add(
+            $"Job {part.UniqueStr} uses split Mazak schedules and must specify a fixture and positive subgroup for each process. Missing fixture or subgroup on processes {string.Join(", ", missingFixtureProcesses)}."
+          );
+        }
+
         var multiPathProcesses = Enumerable
           .Range(1, part.Processes.Count)
           .Where(proc => part.Processes[proc - 1].Paths.Count > 1)

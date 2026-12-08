@@ -40,6 +40,8 @@ using System.Threading.Tasks;
 using BlackMaple.FMSInsight.Tests;
 using BlackMaple.MachineFramework;
 using MazakMachineInterface;
+using NSubstitute;
+using NSubstitute.ExceptionExtensions;
 using Shouldly;
 using WireMock.RequestBuilders;
 using WireMock.ResponseBuilders;
@@ -49,6 +51,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
 {
   public class LogTestBase : IDisposable
   {
+    protected readonly Guid RepositoryId = Guid.NewGuid();
     protected RepositoryConfig _repoCfg;
     protected IRepository jobLog;
     protected List<BlackMaple.MachineFramework.LogEntry> expected =
@@ -76,7 +79,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
       settings = new FMSSettings() { QuarantineQueue = "quarantineQ" };
       settings.Queues["thequeue"] = new QueueInfo() { MaxSizeBeforeStopUnloading = -1 };
 
-      _repoCfg = RepositoryConfig.InitializeMemoryDB(serialSt);
+      _repoCfg = RepositoryConfig.InitializeMemoryDB(serialSt, RepositoryId);
       jobLog = _repoCfg.OpenConnection();
 
       _schedules = new List<MazakScheduleRow>();
@@ -1718,6 +1721,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
             Process = 2,
             Path = 1,
             Face = 2,
+            NativeProcess = 2,
             Quantity = 1,
           }
         );
@@ -1816,6 +1820,905 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
     }
 
     [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task UnidentifiedLoadFailureLeavesQueuedMaterialAndProcessesLaterCsvs(
+      bool required
+    )
+    {
+      AddTestJob("owned-job", "owned-part", [Process(), Process(inputQueue: "thequeue")]);
+      var queued = jobLog.AllocateMaterialID("owned-job", "owned-part", 2);
+      jobLog.RecordAddMaterialToQueue(queued, 1, "thequeue", -1, null, "Test");
+      var originalQuarantine = settings.QuarantineQueue;
+      var selected = ImmutableList.Create(queued);
+      var resolve = !required;
+      mazakCfg = mazakCfg with
+      {
+        LoadStationNumbers = [20],
+        ExactLoadUnloadStations = required ? [20] : [],
+        ResolveLoadUnloadTransaction = (_, visit) =>
+          resolve
+            ? new MazakLoadUnloadResolution.Resolved
+            {
+              MaterialForLoads = ImmutableDictionary<string, MazakResolvedLoad>.Empty.Add(
+                visit.Loads.Single().ForeignId,
+                new MazakResolvedLoad { MaterialIds = selected, TrackUnidentifiedMaterial = true }
+              ),
+              MaterialForUnloads = ImmutableDictionary<string, MazakResolvedUnload>.Empty,
+            }
+            : new MazakLoadUnloadResolution.UnableToResolve("Unsettled pallet handoff"),
+      };
+      var time = DateTime.UtcNow.AddHours(-1);
+      var load = LoadEndEvent(time, "owned-part", process: 2) with { ForeignID = "LG002" };
+      await AssertSkipped(required ? "Unsettled pallet handoff" : "cannot select material IDs");
+
+      load = load with { ForeignID = "LG004", TimeUTC = time.AddMinutes(2) };
+      resolve = true;
+      selected = [];
+      settings = settings with { QuarantineQueue = null };
+      await AssertSkipped("requires a quarantine queue");
+      load = load with { ForeignID = "LG006", TimeUTC = time.AddMinutes(4) };
+      settings = settings with { QuarantineQueue = originalQuarantine };
+      settings.ExternalQueues[originalQuarantine] = "http://external.invalid";
+      await AssertSkipped($"'{originalQuarantine}' is configured as an external queue");
+      settings.ExternalQueues.Remove(originalQuarantine);
+      load = load with { ForeignID = "LG008", TimeUTC = time.AddMinutes(6) };
+      raisedByEvent.Clear();
+      var notificationFailed = false;
+      _repoCfg.NewLogEntry += (_, _, _) =>
+      {
+        if (!notificationFailed)
+        {
+          notificationFailed = true;
+          throw new ArgumentException("Post-commit notification failure");
+        }
+      };
+      TranslateChunk(load, FollowingEvent(load.TimeUTC) with { ForeignID = "LG009" });
+      await Assert.That(notificationFailed).IsTrue();
+      await Assert.That(raisedByEvent.Select(e => e.ForeignID)).IsEquivalentTo(["LG008", "LG009"]);
+      var receipt = jobLog.MostRecentLogEntryForForeignID(load.ForeignID);
+      var tracking = receipt.Material.Single().MaterialID;
+      await Assert.That(tracking).IsEqualTo(queued + 1);
+      await Assert.That(jobLog.GetMaterialDetails(tracking).Unidentified).IsTrue();
+      await Assert.That(jobLog.IsMaterialInQueue(queued)).IsTrue();
+      await Assert.That(jobLog.GetMaterialDetails(tracking + 1)).IsNull();
+      await Assert
+        .That(
+          jobLog
+            .GetLogForMaterial(tracking)
+            .Single(e => e.LogType == LogType.SignalQuarantine)
+            .LocationName
+        )
+        .IsEqualTo(settings.QuarantineQueue);
+      var summary = jobLog.GetJobProductionSummary("owned-job");
+      await Assert.That(summary.AutomationEntryMaterialIds).IsEmpty();
+      await Assert.That(summary.LastLoadUnloadTime).IsEqualTo(receipt.EndTimeUTC);
+
+      mazakCfg = mazakCfg with
+      {
+        ResolveLoadUnloadTransaction = null,
+        ExactLoadUnloadStations = [],
+      };
+      var unload = load with
+      {
+        ForeignID = "LG010",
+        TimeUTC = time.AddMinutes(8),
+        Code = LogCode.UnloadEnd,
+      };
+      TranslateChunk(unload, FollowingEvent(unload.TimeUTC) with { ForeignID = "LG011" });
+      await Assert
+        .That(jobLog.GetMaterialInAllQueues().Single(m => m.MaterialID == tracking).Queue)
+        .IsEqualTo(originalQuarantine);
+      await Assert.That(jobLog.IsMaterialInQueue(queued)).IsTrue();
+      await Assert.That(jobLog.GetJobProductionSummary("owned-job").Completed).IsEmpty();
+
+      async Task AssertSkipped(string reason)
+      {
+        raisedByEvent.Clear();
+        var later = FollowingEvent(load.TimeUTC) with
+        {
+          ForeignID = $"LG{int.Parse(load.ForeignID[2..]) + 1:000}",
+        };
+        var result = TranslateChunk(load, later);
+        var visit = RecordedDiscrepancy(load.ForeignID);
+        await Assert.That(result.PalletWithMostRecentEventAsLoadUnloadEnd).IsNull();
+        await Assert.That(visit.Reason).Contains(reason);
+        await Assert.That(visit.Transfers.Single()).IsEqualTo(load);
+        await Assert.That(raisedByEvent).IsEquivalentTo([later]);
+        await Assert.That(jobLog.IsMaterialInQueue(queued)).IsTrue();
+        await Assert.That(jobLog.GetMaterialDetails(queued + 1)).IsNull();
+        await Assert.That(jobLog.MaxForeignIDInRange("LG", "LH")).IsEqualTo(later.ForeignID);
+      }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ZeroQuantityVisitDoesNotBlockTheNextCsv(bool exact)
+    {
+      AddTestJob("owned-job", "owned-part", [Process()]);
+      var time = DateTime.UtcNow.AddHours(-1);
+      var load = LoadEndEvent(time, "owned-part", quantity: 0) with { ForeignID = "LG002" };
+      var later = FollowingEvent(time, pallet: 2);
+      if (exact)
+        mazakCfg = mazakCfg with
+        {
+          ExactLoadUnloadStations = [1],
+          ResolveLoadUnloadTransaction = (_, _) =>
+            throw new InvalidOperationException(
+              "Invalid transfers should be rejected before resolution."
+            ),
+        };
+
+      TranslateChunk(load, later);
+
+      await Assert.That(jobLog.GetMaterialForJobUnique("owned-job")).IsEmpty();
+      await Assert.That(raisedByEvent).IsEquivalentTo([later]);
+      await Assert.That(jobLog.MaxForeignIDInRange("LG", "LH")).IsEqualTo(later.ForeignID);
+      if (exact)
+        await Assert.That(RecordedDiscrepancy(load.ForeignID).Reason).Contains("positive quantity");
+      else
+        await Assert.That(jobLog.GetLogEntriesForForeignID(load.ForeignID)).IsEmpty();
+    }
+
+    [Test]
+    [Arguments(false, Categories = ["ordinary"])]
+    [Arguments(true, Categories = ["exact"])]
+    public async Task TransferWithMissingNativePalletLeavesQueuedMaterialAndContinues(bool exact)
+    {
+      AddTestJob("owned-job", "owned-part", [Process(inputQueue: "thequeue")]);
+      var queued = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      jobLog.RecordAddMaterialToQueue(queued, 0, "thequeue", -1, null, "Test");
+      var time = DateTime.UtcNow.AddHours(-1);
+      var load = LoadEndEvent(time, "owned-part") with { ForeignID = "LG002", Pallet = -1 };
+      var later = FollowingEvent(time);
+      if (exact)
+        mazakCfg = mazakCfg with
+        {
+          StartingPalletNumber = 100,
+          ExactLoadUnloadStations = [1],
+          ResolveLoadUnloadTransaction = (_, _) => ExactLoad(load.ForeignID, queued),
+        };
+
+      TranslateChunk(load, later);
+
+      await Assert.That(jobLog.IsMaterialInQueue(queued)).IsTrue();
+      await Assert.That(jobLog.CurrentPalletLog(98)).IsEmpty();
+      if (exact)
+        await Assert.That(RecordedDiscrepancy(load.ForeignID).Pallet).IsEqualTo(0);
+      else
+      {
+        await Assert.That(jobLog.GetLogEntriesForForeignID(load.ForeignID)).IsEmpty();
+      }
+      await Assert.That(jobLog.MaxForeignIDInRange("LG", "LH")).IsEqualTo(later.ForeignID);
+      await Assert.That(raisedByEvent).IsEquivalentTo([later]);
+    }
+
+    [Test]
+    public async Task WholePalletDiscrepancyReportsOnlyPhysicalFacesToResolver()
+    {
+      AddTestJob("owned-job", "owned-part", [Process()]);
+      var material = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      var time = DateTime.UtcNow.AddHours(-1);
+      mazakCfg = mazakCfg with { ExactLoadUnloadStations = [1] };
+      var unknown = LoadEndEvent(time, "owned-part", process: 0) with { ForeignID = "LG001" };
+      TranslateChunk(unknown, FollowingEvent(time) with { ForeignID = "LG002" });
+      await Assert
+        .That(RecordedDiscrepancy(unknown.ForeignID).Transfers.Single())
+        .IsEqualTo(unknown);
+
+      var load = unknown with { Process = 1, ForeignID = "LG003", TimeUTC = time.AddMinutes(2) };
+      ImmutableHashSet<int> unresolvedFaces = [];
+      mazakCfg = mazakCfg with
+      {
+        ResolveLoadUnloadTransaction = (_, visit) =>
+        {
+          unresolvedFaces = visit.UnaccountedPalletFaces;
+          return ExactLoad(load.ForeignID, material);
+        },
+      };
+      TranslateChunk(load, FollowingEvent(load.TimeUTC) with { ForeignID = "LG004" });
+
+      await Assert.That(unresolvedFaces).IsEquivalentTo([1]);
+      await Assert
+        .That(jobLog.MostRecentLogEntryForForeignID(load.ForeignID).Material.Single().MaterialID)
+        .IsEqualTo(material);
+    }
+
+    [Test]
+    public async Task SplitFixtureSubgroupKeepsItsIdentityWhenAnotherFaceIsUnaccounted()
+    {
+      AddTestJob("split-job", "split-part", [Process(), Process()]);
+      AddTestJob("combined-job", "combined-part", [Process(), Process()]);
+      var schedules = (List<MazakScheduleRow>)mazakData.Schedules;
+      schedules[0] = schedules[0] with { Comment = "split-job-2-1-InsightS" };
+      AddTestPartPrograms(schedules[0].Id, true, ["100"]);
+      var installedProcess = mazakData.Parts.Single().Processes;
+      installedProcess[0] = installedProcess[0] with { Fixture = "F:1:1:3" };
+      var split = jobLog.AllocateMaterialID("split-job", "split-part", 2);
+      var combined = jobLog.AllocateMaterialID("combined-job", "combined-part", 2);
+      var time = DateTime.UtcNow.AddHours(-1);
+      var splitLoad = LoadEndEvent(time, "split-part") with { ForeignID = "LG001" };
+      var combinedLoad = LoadEndEvent(time, "combined-part", process: 2) with
+      {
+        ForeignID = "LG002",
+      };
+      mazakCfg = mazakCfg with
+      {
+        ExactLoadUnloadStations = [1],
+        ResolveLoadUnloadTransaction = (_, context) =>
+        {
+          var splitFace = context.Loads.Single(face => face.JobUnique == "split-job");
+          splitFace.NativeProcess.ShouldBe(1);
+          splitFace.Process.ShouldBe(2);
+          splitFace.Face.ShouldBe(3);
+          var resolved = ExactLoad(splitLoad.ForeignID, split);
+          return resolved with
+          {
+            MaterialForLoads = resolved.MaterialForLoads.Add(
+              combinedLoad.ForeignID,
+              new MazakResolvedLoad { MaterialIds = [combined] }
+            ),
+          };
+        },
+      };
+      TranslateChunk(splitLoad, combinedLoad, FollowingEvent(time));
+      await Assert.That(LogForForeignID("LG001").Single().Material.Single().Face).IsEqualTo(3);
+
+      var splitStart = splitLoad with
+      {
+        Code = LogCode.MachineCycleStart,
+        ForeignID = "LG004",
+        TimeUTC = time.AddMinutes(2),
+        Program = "100",
+      };
+      var splitEnd = splitStart with
+      {
+        Code = LogCode.MachineCycleEnd,
+        ForeignID = "LG005",
+        TimeUTC = time.AddMinutes(3),
+      };
+      var failedUnload = combinedLoad with
+      {
+        Code = LogCode.UnloadEnd,
+        ForeignID = "LG006",
+        TimeUTC = time.AddMinutes(4),
+      };
+      mazakCfg = mazakCfg with { ResolveLoadUnloadTransaction = null };
+      TranslateChunk(
+        splitStart,
+        splitEnd,
+        failedUnload,
+        FollowingEvent(failedUnload.TimeUTC) with
+        {
+          ForeignID = "LG007",
+        }
+      );
+      await Assert.That(RecordedDiscrepancy("LG006").AffectedFaces).IsEquivalentTo([2]);
+
+      // A new translator reads the committed discrepancy. The split job's process-2
+      // machining still belongs to subgroup 3, independent of the combined process-2 face.
+      var trackedEnd = splitEnd with { ForeignID = "LG009", TimeUTC = time.AddMinutes(6) };
+      TranslateChunk(
+        splitStart with
+        {
+          ForeignID = "LG008",
+          TimeUTC = time.AddMinutes(5),
+        },
+        trackedEnd,
+        splitEnd with
+        {
+          ForeignID = "LG010",
+          TimeUTC = time.AddMinutes(7),
+          FullPartName = combinedLoad.FullPartName,
+          JobPartName = combinedLoad.JobPartName,
+          Process = 2,
+        }
+      );
+      var material = LogForForeignID("LG009").Single().Material.Single();
+      await Assert.That(material.MaterialID).IsEqualTo(split);
+      await Assert.That(material.Face).IsEqualTo(3);
+      await Assert.That(LogForForeignID("LG010").Single().Material).IsEmpty();
+
+      var failedSplitUnload = splitLoad with
+      {
+        Code = LogCode.UnloadEnd,
+        ForeignID = "LG011",
+        TimeUTC = time.AddMinutes(8),
+      };
+      TranslateChunk(
+        failedSplitUnload,
+        FollowingEvent(failedSplitUnload.TimeUTC) with
+        {
+          ForeignID = "LG012",
+        }
+      );
+      var discrepancy = RecordedDiscrepancy("LG011");
+      await Assert.That(discrepancy.AffectedFaces).IsEquivalentTo([3]);
+      await Assert.That(discrepancy.Transfers.Single().Process).IsEqualTo(1);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task LaterSplitLoadWithoutAnInputQueueNeedsVerifiedIdentity(bool resolved)
+    {
+      AddTestJob("split-job", "split-part", [Process(), Process()]);
+      AddTestPart("split-job", "split-part", numProc: 1);
+      var schedules = (List<MazakScheduleRow>)mazakData.Schedules;
+      schedules[0] = schedules[0] with { Comment = "split-job-1-1-InsightS" };
+      schedules[1] = schedules[1] with { Comment = "split-job-2-1-InsightS" };
+      AddTestPartPrograms(schedules[0].Id, true, ["100"]);
+      AddTestPartPrograms(schedules[1].Id, true, ["200"]);
+      foreach (var part in mazakData.Parts)
+      {
+        var subgroup = part.PartName == schedules[0].PartName ? 3 : 4;
+        part.Processes[0] = part.Processes[0] with { Fixture = $"F:1:1:{subgroup}" };
+      }
+
+      var time = DateTime.UtcNow.AddHours(-1);
+      var first = LoadEndEvent(time, "split-part", station: 2) with { ForeignID = "LG001" };
+      mazakCfg = mazakCfg with { ExactLoadUnloadStations = [2] };
+      TranslateChunk(first, FollowingEvent(time) with { ForeignID = "LG002" });
+      await Assert.That(RecordedDiscrepancy("LG001").AffectedFaces).IsEquivalentTo([3]);
+
+      var material = jobLog.AllocateMaterialID("split-job", "split-part", 2);
+      if (resolved)
+        mazakCfg = mazakCfg with
+        {
+          ResolveLoadUnloadTransaction = (_, _) => ExactLoad("LG003", material),
+        };
+
+      var later = LoadEndEvent(time.AddMinutes(2), "split-part") with
+      {
+        FullPartName = schedules[1].PartName,
+        ForeignID = "LG003",
+      };
+      TranslateChunk(later, FollowingEvent(later.TimeUTC) with { ForeignID = "LG004" });
+      if (resolved)
+      {
+        var loaded = LogForForeignID("LG003").Single().Material.Single();
+        await Assert.That(loaded.MaterialID).IsEqualTo(material);
+        await Assert.That(loaded.Face).IsEqualTo(4);
+      }
+      else
+      {
+        await Assert.That(RecordedDiscrepancy("LG003").AffectedFaces).IsEquivalentTo([4]);
+      }
+      await Assert.That(jobLog.GetMaterialDetails(material + 1)).IsNull();
+      await Assert.That(jobLog.MaxForeignIDInRange("LG", "LH")).IsEqualTo("LG004");
+    }
+
+    [Test]
+    public async Task UnaccountedFaceKeepsLaterMachiningAndUnloadsUnidentified()
+    {
+      AddTestJob("owned-job", "owned-part", [Process(inputQueue: "thequeue")]);
+      var previous = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      var otherFace = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      var queued = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      jobLog.RecordAddMaterialToQueue(queued, 0, "thequeue", -1, null, "Test");
+      mazakCfg = mazakCfg with
+      {
+        ExactLoadUnloadStations = [1],
+        ResolveLoadUnloadTransaction = (_, _) => ExactLoad("LG001", previous),
+      };
+      var time = DateTime.UtcNow.AddHours(-1);
+      var load = LoadEndEvent(time, "owned-part") with { ForeignID = "LG001" };
+      TranslateChunk(load, FollowingEvent(time) with { ForeignID = "LG002" });
+      await Assert
+        .That(jobLog.MostRecentLogEntryForForeignID(load.ForeignID).Material.Single().MaterialID)
+        .IsEqualTo(previous);
+
+      var failed = load with
+      {
+        Code = LogCode.UnloadEnd,
+        ForeignID = "LG003",
+        TimeUTC = time.AddMinutes(2),
+      };
+      mazakCfg = mazakCfg with { ResolveLoadUnloadTransaction = null };
+      TranslateChunk(failed, FollowingEvent(failed.TimeUTC) with { ForeignID = "LG004" });
+      await Assert
+        .That(MazakUnaccountedVisit.Read(jobLog.MostRecentLogEntryForForeignID(failed.ForeignID)))
+        .IsNotNull();
+
+      // A load on the other face starts a new pallet cycle. The older discrepancy is still
+      // authoritative for face 1 after a new translator starts up with ordinary policy.
+      jobLog.RecordLoadUnloadComplete(
+        toLoad:
+        [
+          new MaterialToLoadOntoFace
+          {
+            MaterialIDs = [otherFace],
+            Process = 1,
+            Path = 1,
+            FaceNum = 2,
+            ActiveOperationTime = TimeSpan.Zero,
+          },
+        ],
+        previouslyLoaded: [],
+        toUnload: [],
+        previouslyUnloaded: [],
+        lulNum: 2,
+        pallet: load.Pallet,
+        totalElapsed: TimeSpan.Zero,
+        timeUTC: time.AddMinutes(3),
+        externalQueues: ImmutableDictionary<string, string>.Empty
+      );
+      await Assert
+        .That(jobLog.CurrentPalletLog(load.Pallet).Any(e => e.ForeignID == failed.ForeignID))
+        .IsFalse();
+      mazakCfg = mazakCfg with { ExactLoadUnloadStations = [] };
+      var start = load with
+      {
+        Code = LogCode.MachineCycleStart,
+        ForeignID = "LG005",
+        TimeUTC = time.AddMinutes(4),
+      };
+      var end = start with
+      {
+        Code = LogCode.MachineCycleEnd,
+        ForeignID = "LG006",
+        TimeUTC = time.AddMinutes(5),
+      };
+      var unload = failed with { ForeignID = "LG007", TimeUTC = time.AddMinutes(6) };
+      var later = FollowingEvent(unload.TimeUTC) with { ForeignID = "LG008" };
+      TranslateChunk(start, end, unload, later);
+
+      await Assert.That(jobLog.MostRecentLogEntryForForeignID(end.ForeignID).Material).IsEmpty();
+      await Assert.That(RecordedDiscrepancy(unload.ForeignID).Transfers.Single()).IsEqualTo(unload);
+      await Assert.That(jobLog.MaxForeignIDInRange("LG", "LH")).IsEqualTo(later.ForeignID);
+      await Assert.That(jobLog.IsMaterialInQueue(queued)).IsTrue();
+      await Assert.That(jobLog.GetMaterialDetails(queued + 1)).IsNull();
+      await Assert.That(jobLog.GetJobProductionSummary("owned-job").Completed).IsEmpty();
+    }
+
+    [Test]
+    [Arguments("verified", Categories = ["verified"])]
+    [Arguments("notification-failed", Categories = ["notification-failed"])]
+    [Arguments("known-outgoing", Categories = ["known-outgoing"])]
+    [Arguments("invalid-replacement", Categories = ["invalid-replacement"])]
+    public async Task CombinedVisitRestoresTrackingAfterAnUnaccountedLoad(string scenario)
+    {
+      AddTestJob("owned-job", "owned-part", [Process(inputQueue: "thequeue")]);
+      var previous = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      var incoming = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      var unrelated = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      jobLog.RecordAddMaterialToQueue(incoming, 0, "thequeue", -1, null, "Test");
+      jobLog.RecordAddMaterialToQueue(unrelated, 0, "thequeue", -1, null, "Test");
+      var time = DateTime.UtcNow.AddHours(-1);
+      var original = LoadEndEvent(time, "owned-part") with { ForeignID = "LG001" };
+      mazakCfg = mazakCfg with
+      {
+        ExactLoadUnloadStations = [1],
+        ResolveLoadUnloadTransaction = (_, _) => ExactLoad(original.ForeignID, previous),
+      };
+      TranslateChunk(original, FollowingEvent(time) with { ForeignID = "LG002" });
+
+      var knownOutgoing = scenario == "known-outgoing";
+      if (!knownOutgoing)
+      {
+        mazakCfg = mazakCfg with { ResolveLoadUnloadTransaction = null };
+        var failedLoad = original with { ForeignID = "LG003", TimeUTC = time.AddMinutes(2) };
+        TranslateChunk(failedLoad, FollowingEvent(failedLoad.TimeUTC) with { ForeignID = "LG004" });
+        await Assert
+          .That(RecordedDiscrepancy(failedLoad.ForeignID).Transfers.Single())
+          .IsEqualTo(failedLoad);
+      }
+
+      var firstMachineStart = original with
+      {
+        Code = LogCode.MachineCycleStart,
+        ForeignID = "LG005",
+        TimeUTC = time.AddMinutes(4),
+      };
+      var firstMachineEnd = firstMachineStart with
+      {
+        Code = LogCode.MachineCycleEnd,
+        ForeignID = "LG006",
+        TimeUTC = time.AddMinutes(5),
+      };
+      TranslateChunk(firstMachineStart, firstMachineEnd);
+      await Assert
+        .That(
+          jobLog
+            .MostRecentLogEntryForForeignID(firstMachineEnd.ForeignID)
+            .Material.Select(m => m.MaterialID)
+        )
+        .IsEquivalentTo(knownOutgoing ? ImmutableList.Create(previous) : ImmutableList<long>.Empty);
+
+      var unload = original with
+      {
+        Code = LogCode.UnloadEnd,
+        ForeignID = "LG007",
+        TimeUTC = time.AddMinutes(6),
+      };
+      var load = unload with { Code = LogCode.LoadEnd, ForeignID = "LG008" };
+      var movement = FollowingEvent(load.TimeUTC) with { ForeignID = "LG009" };
+      ImmutableHashSet<int> unresolvedFaces = [];
+      mazakCfg = mazakCfg with
+      {
+        ResolveLoadUnloadTransaction = (_, visit) =>
+        {
+          unresolvedFaces = visit.UnaccountedPalletFaces;
+          return ExactLoad(load.ForeignID, scenario == "invalid-replacement" ? [] : [incoming]) with
+          {
+            MaterialForUnloads = ImmutableDictionary<string, MazakResolvedUnload>.Empty.Add(
+              unload.ForeignID,
+              new() { MaterialIDToDestination = [], MaterialUnaccounted = true }
+            ),
+          };
+        },
+      };
+      var notified = false;
+      if (scenario == "notification-failed")
+        _repoCfg.NewLogEntry += (_, _, _) =>
+        {
+          if (!notified)
+          {
+            notified = true;
+            throw new ArgumentException("Notification failed after the turnover committed");
+          }
+        };
+      TranslateChunk(unload, load, movement);
+      await Assert
+        .That(unresolvedFaces)
+        .IsEquivalentTo(knownOutgoing ? ImmutableHashSet<int>.Empty : ImmutableHashSet.Create(1));
+      await Assert.That(jobLog.IsMaterialInQueue(unrelated)).IsTrue();
+      await Assert.That(jobLog.MaxForeignIDInRange("LG", "LH")).IsEqualTo(movement.ForeignID);
+      await Assert.That(jobLog.GetJobProductionSummary("owned-job").Completed).IsEmpty();
+
+      if (knownOutgoing || scenario == "invalid-replacement")
+      {
+        await Assert
+          .That(RecordedDiscrepancy(load.ForeignID).Transfers)
+          .IsEquivalentTo([unload, load]);
+        await Assert.That(jobLog.MostRecentLogEntryForForeignID(unload.ForeignID)).IsNull();
+        await Assert.That(jobLog.IsMaterialInQueue(incoming)).IsTrue();
+        return;
+      }
+
+      await Assert.That(notified).IsEqualTo(scenario == "notification-failed");
+      var departure = jobLog.MostRecentLogEntryForForeignID(unload.ForeignID);
+      var arrival = jobLog.MostRecentLogEntryForForeignID(load.ForeignID);
+      await Assert.That(departure.Result).IsEqualTo("UNLOAD");
+      await Assert.That(departure.Material).IsEmpty();
+      await Assert
+        .That(departure.ProgramDetails[MaterialToUnloadFromFace.UnaccountedQuantityKey])
+        .IsEqualTo("1");
+      await Assert
+        .That(departure.ProgramDetails[MaterialToUnloadFromFace.UnaccountedFaceKey])
+        .IsEqualTo("1");
+      await Assert.That(arrival.Material.Single().MaterialID).IsEqualTo(incoming);
+      await Assert.That(jobLog.IsMaterialInQueue(incoming)).IsFalse();
+      await Assert.That(jobLog.GetJobProductionSummary("owned-job").LastUnloadTime).IsNull();
+
+      // A fresh ordinary translator can use the replacement load to attribute later work.
+      mazakCfg = mazakCfg with
+      {
+        ResolveLoadUnloadTransaction = null,
+        ExactLoadUnloadStations = [],
+      };
+      var secondMachineStart = firstMachineStart with
+      {
+        ForeignID = "LG010",
+        TimeUTC = time.AddMinutes(8),
+      };
+      var secondMachineEnd = firstMachineEnd with
+      {
+        ForeignID = "LG011",
+        TimeUTC = time.AddMinutes(9),
+      };
+      var finalUnload = unload with { ForeignID = "LG012", TimeUTC = time.AddMinutes(10) };
+      TranslateChunk(
+        secondMachineStart,
+        secondMachineEnd,
+        finalUnload,
+        FollowingEvent(finalUnload.TimeUTC) with
+        {
+          ForeignID = "LG013",
+        }
+      );
+      await Assert
+        .That(
+          jobLog
+            .MostRecentLogEntryForForeignID(secondMachineEnd.ForeignID)
+            .Material.Single()
+            .MaterialID
+        )
+        .IsEqualTo(incoming);
+      await Assert
+        .That(
+          jobLog.MostRecentLogEntryForForeignID(finalUnload.ForeignID).Material.Single().MaterialID
+        )
+        .IsEqualTo(incoming);
+      await Assert
+        .That(jobLog.GetLogForMaterial(previous).Any(e => e.Result == "UNLOAD" && !e.StartOfCycle))
+        .IsFalse();
+      await Assert.That(jobLog.GetJobProductionSummary("owned-job").Completed[(1, 1)]).IsEqualTo(1);
+    }
+
+    private MazakUnaccountedVisit RecordedDiscrepancy(string lastForeignId) =>
+      MazakUnaccountedVisit.Read(jobLog.MostRecentLogEntryForForeignID(lastForeignId));
+
+    [Test]
+    public async Task ReplacementInSamePollClearsDiscrepancyAlarmAndKeepsTheAuditRecord()
+    {
+      AddTestJob("owned-job", "owned-part", [Process()]);
+      var material = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      var time = DateTime.UtcNow.AddHours(-1);
+      var unknown = LoadEndEvent(time, "owned-part") with { ForeignID = "LG001" };
+      var replacement = unknown with { ForeignID = "LG003", TimeUTC = time.AddMinutes(2) };
+      mazakCfg = mazakCfg with
+      {
+        ExactLoadUnloadStations = [1],
+        ResolveLoadUnloadTransaction = (_, visit) =>
+          visit.Loads.Single().ForeignId == replacement.ForeignID
+            ? ExactLoad(replacement.ForeignID, material)
+            : new MazakLoadUnloadResolution.UnableToResolve("Unknown source"),
+      };
+      var native = ReplayNative(out var setLogs);
+      setLogs([
+        unknown,
+        FollowingEvent(time) with
+        {
+          ForeignID = "LG002",
+        },
+        replacement,
+        FollowingEvent(replacement.TimeUTC) with
+        {
+          ForeignID = "LG004",
+        },
+      ]);
+      using var sync = new MazakSync(native, settings, mazakCfg);
+
+      var state = sync.CalculateCellState(jobLog);
+
+      await Assert
+        .That(RecordedDiscrepancy(unknown.ForeignID).Transfers.Single())
+        .IsEqualTo(unknown);
+      await Assert
+        .That(state.CurrentStatus.Material.Single(m => m.Location.PalletNum == 1).MaterialID)
+        .IsEqualTo(material);
+      await Assert
+        .That(
+          state.CurrentStatus.AlarmDetails?.Any(a => a.Code == "mazak-unaccounted-visit") == true
+        )
+        .IsFalse();
+      await Assert
+        .That(
+          sync.RebuildCurrentStatus(jobLog, state)
+            .AlarmDetails?.Any(a => a.Code == "mazak-unaccounted-visit") == true
+        )
+        .IsFalse();
+    }
+
+    [Test]
+    public async Task MazakLogSubscriberFailureDoesNotBlockLaterCsvs()
+    {
+      AddTestJob("owned-job", "owned-part", [Process()]);
+      var material = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      var time = DateTime.UtcNow.AddHours(-1);
+      var load = LoadEndEvent(time, "owned-part") with { ForeignID = "LG002" };
+      var later = FollowingEvent(time);
+      mazakCfg = mazakCfg with
+      {
+        ExactLoadUnloadStations = [1],
+        ResolveLoadUnloadTransaction = (_, _) => ExactLoad(load.ForeignID, material),
+      };
+      var native = Substitute.For<IMazakDB>();
+      native.LoadAllDataAndLogs("").Returns(mazakData with { Pallets = [], Logs = [load, later] });
+      using var synchronization = new MazakSync(native, settings, mazakCfg);
+      synchronization.MazakLogEvent += (e, _) =>
+      {
+        raisedByEvent.Add(e);
+        if (e.ForeignID == load.ForeignID)
+          throw new InvalidOperationException("Mazak log subscriber failed");
+      };
+
+      var observation = synchronization.AcquireCellState("");
+      var result = synchronization.ReconcileCellState(jobLog, observation);
+      synchronization.AcknowledgeLogs(result);
+      await Assert.That(RecordedDiscrepancy(load.ForeignID)).IsNull();
+      await Assert.That(result.CommittedLogWatermark).IsEqualTo(later.ForeignID);
+      native.Received(1).DeleteLogs(later.ForeignID);
+      await Assert
+        .That(jobLog.MostRecentLogEntryForForeignID(load.ForeignID).Material.Single().MaterialID)
+        .IsEqualTo(material);
+      var committed = jobLog.GetRecentLog(0).ToImmutableList();
+
+      var replayed = synchronization.ReconcileCellState(jobLog, observation);
+      await Assert.That(replayed.CommittedLogWatermark).IsEqualTo(later.ForeignID);
+      await Assert.That(jobLog.GetRecentLog(0)).IsEquivalentTo(committed);
+      await Assert.That(raisedByEvent).IsEquivalentTo([load, later]);
+    }
+
+    [Test]
+    [Arguments("read")]
+    [Arguments("transfer")]
+    [Arguments("discrepancy")]
+    [Arguments("notification")]
+    [Arguments("notification-receipt")]
+    public async Task RepositoryFailureRetriesInCsvOrderAfterRestart(string failure)
+    {
+      AddTestJob("owned-job", "owned-part", [Process()]);
+      var material = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      var time = DateTime.UtcNow.AddHours(-1);
+      var initial = FollowingEvent(time.AddMinutes(-2), pallet: 2) with { ForeignID = "LG001" };
+      var load = LoadEndEvent(time, "owned-part") with { ForeignID = "LG002" };
+      var later = FollowingEvent(time, pallet: 2) with { ForeignID = "LG003" };
+      var failing = true;
+      mazakCfg = mazakCfg with
+      {
+        ExactLoadUnloadStations = [1],
+        CanQuarantineMissingMaterial = _ => false,
+        ResolveLoadUnloadTransaction = (repo, _) =>
+        {
+          if (failure == "read")
+            repo.GetMaterialDetails(material);
+          return failure switch
+          {
+            "discrepancy" => new MazakLoadUnloadResolution.UnableToResolve("Unknown source"),
+            "transfer" => new MazakLoadUnloadResolution.Resolved
+            {
+              MaterialForLoads = ImmutableDictionary<string, MazakResolvedLoad>.Empty.Add(
+                load.ForeignID,
+                new MazakResolvedLoad { MaterialIds = [], TrackUnidentifiedMaterial = true }
+              ),
+              MaterialForUnloads = ImmutableDictionary<string, MazakResolvedUnload>.Empty,
+            },
+            _ => ExactLoad(load.ForeignID, material),
+          };
+        },
+      };
+      var notificationFails = failure is "notification" or "notification-receipt";
+      if (notificationFails)
+        _repoCfg.NewLogEntry += (entry, _, _) =>
+        {
+          if (!failing || entry.ForeignID != load.ForeignID)
+            return;
+          if (failure == "notification-receipt")
+            throw new ArgumentException("Notification failed after commit");
+          throw new InvalidOperationException("Notification failed after commit");
+        };
+      var repository = FaultRepository.Wrap(jobLog, (method, _) =>
+        failing
+        && method
+          == (
+            failure switch
+            {
+              "read" => nameof(IRepository.GetMaterialDetails),
+              "discrepancy" => nameof(IRepository.RecordGeneralMessage),
+              _ => nameof(IRepository.GetLogEntriesForForeignID),
+            }
+          )
+      );
+      var native = ReplayNative(out var setLogs);
+      setLogs([initial, load, later]);
+
+      using var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+        $"Data Source=file:${RepositoryId}?mode=memory&cache=shared"
+      );
+      connection.Open();
+      using var trigger = connection.CreateCommand();
+      if (failure == "transfer")
+      {
+        trigger.CommandText = """
+          CREATE TRIGGER fail_mazak_load BEFORE INSERT ON stations
+          WHEN NEW.ForeignID = 'LG002' AND NEW.Result = 'LOAD'
+          BEGIN SELECT RAISE(ABORT, 'injected load write failure'); END;
+          """;
+        trigger.ExecuteNonQuery();
+      }
+
+      using (var sync = new MazakSync(native, settings, mazakCfg))
+      {
+        if (failure == "notification")
+          await Assert
+            .That(() => sync.CalculateCellState(repository))
+            .Throws<InvalidOperationException>();
+        else
+          await Assert
+            .That(() => sync.CalculateCellState(repository))
+            .Throws<Microsoft.Data.Sqlite.SqliteException>();
+        await Assert
+          .That(sync.CaptureLogWatermark(jobLog))
+          .IsEqualTo(notificationFails ? load.ForeignID : initial.ForeignID);
+        await Assert.That(jobLog.MostRecentLogEntryForForeignID(later.ForeignID)).IsNull();
+        native.DidNotReceiveWithAnyArgs().DeleteLogs("");
+      }
+
+      if (failure == "transfer")
+      {
+        await Assert.That(jobLog.GetMaterialDetails(material + 1)).IsNull();
+        trigger.CommandText = "DROP TRIGGER fail_mazak_load";
+        trigger.ExecuteNonQuery();
+      }
+      failing = false;
+      using var restarted = new MazakSync(native, settings, mazakCfg);
+      var state = restarted.CalculateCellState(repository);
+      await Assert.That(state.StoppedBecauseRecentLogEvent).IsFalse();
+      native.Received(1).DeleteLogs(later.ForeignID);
+      var receipt = jobLog.GetLogEntriesForForeignID(load.ForeignID).Single();
+      await Assert
+        .That(receipt.Counter)
+        .IsLessThan(jobLog.MostRecentLogEntryForForeignID(later.ForeignID).Counter);
+      if (failure == "discrepancy")
+        await Assert.That(MazakUnaccountedVisit.Read(receipt)?.Transfers.Single()).IsEqualTo(load);
+      else if (failure == "transfer")
+      {
+        await Assert.That(receipt.Material.Single().MaterialID).IsEqualTo(material + 1);
+        await Assert.That(jobLog.GetMaterialDetails(material + 1).Unidentified).IsTrue();
+        await Assert.That(jobLog.GetMaterialDetails(material + 2)).IsNull();
+      }
+      else
+        await Assert.That(receipt.Material.Single().MaterialID).IsEqualTo(material);
+    }
+
+    private IMazakDB ReplayNative(out Action<ImmutableList<MazakMachineInterface.LogEntry>> setLogs)
+    {
+      ImmutableList<MazakMachineInterface.LogEntry> logs = [];
+      var native = Substitute.For<IMazakDB>();
+      var pallet = 1;
+      var schedule = mazakData.Schedules.Single();
+      AddTestPartPrograms(schedule.Id, insightPart: true, ["1001"]);
+      native
+        .LoadAllDataAndLogs(Arg.Any<string>())
+        .Returns(_ =>
+          mazakData with
+          {
+            Pallets = [new MazakPalletRow { PalletNumber = pallet, Fixture = "fixture" }],
+            PalletPositions =
+            [
+              new MazakPalletPositionRow { PalletNumber = pallet, PalletPosition = "S012" },
+            ],
+            PalletSubStatuses =
+            [
+              new MazakPalletSubStatusRow
+              {
+                PalletNumber = pallet,
+                ScheduleID = schedule.Id,
+                PartProcessNumber = 1,
+                FixQuantity = 1,
+              },
+            ],
+            Logs = logs,
+          }
+        );
+      setLogs = csv => logs = csv;
+      return native;
+    }
+
+    public class FaultRepository : System.Reflection.DispatchProxy
+    {
+      private IRepository target;
+      private Func<string, object[], bool> fail;
+
+      public static IRepository Wrap(IRepository target, Func<string, object[], bool> fail)
+      {
+        var repository = Create<IRepository, FaultRepository>();
+        var proxy = (FaultRepository)repository;
+        proxy.target = target;
+        proxy.fail = fail;
+        return repository;
+      }
+
+      protected override object Invoke(System.Reflection.MethodInfo method, object[] args)
+      {
+        if (fail(method.Name, args))
+          throw new Microsoft.Data.Sqlite.SqliteException("Injected repository I/O failure", 10);
+        try
+        {
+          return method.Invoke(target, args);
+        }
+        catch (System.Reflection.TargetInvocationException ex) when (ex.InnerException is not null)
+        {
+          System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+          throw;
+        }
+      }
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task CommittedExactLoadIsNotRepeatedWhenRepositoryNotificationThrows(
@@ -1840,7 +2743,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
         if (!threw)
         {
           threw = true;
-          throw new InvalidOperationException("Post-commit notification failure");
+          throw new ArgumentException("Post-commit notification failure");
         }
       };
       var time = DateTime.UtcNow.AddHours(-1);
@@ -1959,9 +2862,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
           if (!notificationThrew)
           {
             notificationThrew = true;
-            throw new InvalidOperationException(
-              "Mixed transaction committed before notification failed"
-            );
+            throw new ArgumentException("Mixed transaction committed before notification failed");
           }
         };
       TranslateChunk(
@@ -2199,6 +3100,68 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
     }
 
     [Test]
+    [Arguments("null-transfers", Categories = ["null-transfers"])]
+    [Arguments("null-transfer", Categories = ["null-transfer"])]
+    [Arguments("null-transfer-material", Categories = ["null-transfer-material"])]
+    [Arguments("null-transfer-piece", Categories = ["null-transfer-piece"])]
+    [Arguments("null-boundaries", Categories = ["null-boundaries"])]
+    [Arguments("null-boundary", Categories = ["null-boundary"])]
+    [Arguments("null-boundary-material", Categories = ["null-boundary-material"])]
+    [Arguments("null-boundary-piece", Categories = ["null-boundary-piece"])]
+    public async Task MalformedBasketCompletionRecordsDiscrepancyAndContinues(string malformed)
+    {
+      AddTestJob("owned-job", "owned-part", [Process()]);
+      var material = jobLog.AllocateMaterialID("owned-job", "owned-part", 1);
+      InitializeBasket(OccupiedBasket(material));
+      var handoff = BasketHandoff(material, ontoBasket: false);
+      var transfer = handoff.Transfers.Single();
+      var boundary = new BasketCycleBoundary.End { BasketId = 4, Material = transfer.Material };
+      var invalid = malformed switch
+      {
+        "null-transfers" => handoff with { Transfers = null },
+        "null-transfer" => handoff with { Transfers = [null] },
+        "null-transfer-material" => handoff with
+        {
+          Transfers = [transfer with { Material = null }],
+        },
+        "null-transfer-piece" => handoff with { Transfers = [transfer with { Material = [null] }] },
+        "null-boundaries" => handoff with { CycleBoundaries = null },
+        "null-boundary" => handoff with { CycleBoundaries = [null] },
+        "null-boundary-material" => handoff with
+        {
+          CycleBoundaries = [boundary with { Material = null }],
+        },
+        "null-boundary-piece" => handoff with
+        {
+          CycleBoundaries = [boundary with { Material = [null] }],
+        },
+        _ => throw new ArgumentOutOfRangeException(nameof(malformed)),
+      };
+      var time = DateTime.UtcNow.AddHours(-1);
+      var load = LoadEndEvent(time, "owned-part") with { ForeignID = "LG002" };
+      var later = FollowingEvent(time, pallet: 2);
+      mazakCfg = mazakCfg with
+      {
+        ExactLoadUnloadStations = [1],
+        ResolveLoadUnloadTransaction = (_, _) =>
+          ExactLoad(load.ForeignID, material) with
+          {
+            BasketCompletion = invalid,
+          },
+      };
+
+      TranslateChunk(load, later);
+
+      await Assert.That(RecordedDiscrepancy(load.ForeignID).Transfers.Single()).IsEqualTo(load);
+      await Assert.That(jobLog.MaxForeignIDInRange("LG", "LH")).IsEqualTo(later.ForeignID);
+      await Assert.That(jobLog.GetMaterialDetails(material).Paths).IsNull();
+      await Assert.That(jobLog.GetMaterialDetails(material + 1)).IsNull();
+      await Assert
+        .That(jobLog.GetBasketContents(4).Slots.Values.Single().Material.Single().MaterialID)
+        .IsEqualTo(material);
+    }
+
+    [Test]
     public async Task StockerArrivalReusesMachiningIdentityWithoutLoadHistory()
     {
       AddTestJob("owned-job", "owned-part", [Process(), Process()]);
@@ -2336,7 +3299,15 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
       var process = new ProcessInfo
       {
         BasketUnloadStations = basket ? [12] : null,
-        Paths = [JobLogTest.EmptyPath with { OutputQueue = "thequeue" }],
+        Paths =
+        [
+          JobLogTest.EmptyPath with
+          {
+            OutputQueue = "thequeue",
+            Fixture = "test-fixture",
+            Face = 1,
+          },
+        ],
       };
       AddTestJob(
         "owned-job",
@@ -2351,6 +3322,15 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
             .ToList(),
         };
       var time = DateTime.UtcNow.AddHours(-1);
+      var originalConfig = mazakCfg;
+      if (split)
+      {
+        var loaded = jobLog.AllocateMaterialID("owned-job", "owned-part", 3);
+        mazakCfg = mazakCfg with
+        {
+          ResolveLoadUnloadTransaction = (_, _) => ExactLoad("LG000", loaded),
+        };
+      }
       TranslateChunk(
         LoadEndEvent(time, "owned-part") with
         {
@@ -2358,6 +3338,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
         },
         FollowingEvent(time)
       );
+      mazakCfg = originalConfig;
       var id = CurrentPalletLog(1)
         .Single(e => e.Result == "LOAD" && !e.StartOfCycle)
         .Material.Single()
@@ -2526,7 +3507,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
         if (notificationFailure && !notificationThrew)
         {
           notificationThrew = true;
-          throw new InvalidOperationException("Committed basket return notification failure");
+          throw new ArgumentException("Committed basket return notification failure");
         }
       };
       TranslateChunk(
@@ -3903,6 +4884,8 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
             Paths = ImmutableList.Create(
               JobLogTest.EmptyPath with
               {
+                Fixture = "test-fixture",
+                Face = 1,
                 InputQueue = "thequeue",
                 ExpectedLoadTime = TimeSpan.FromMinutes(7),
               }
@@ -4043,6 +5026,8 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
             Paths = ImmutableList.Create(
               JobLogTest.EmptyPath with
               {
+                Fixture = "test-fixture",
+                Face = 1,
                 InputQueue = "thequeue",
                 OutputQueue = "proc2out",
               }
@@ -4198,7 +5183,14 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
           },
           new ProcessInfo()
           {
-            Paths = ImmutableList.Create(JobLogTest.EmptyPath with { InputQueue = "thequeue" }),
+            Paths = ImmutableList.Create(
+              JobLogTest.EmptyPath with
+              {
+                Fixture = "test-fixture",
+                Face = 1,
+                InputQueue = "thequeue",
+              }
+            ),
           }
         ),
       };

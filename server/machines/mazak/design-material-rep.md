@@ -44,30 +44,70 @@ its pieces ready in the Material field of the next process. This suits work whos
 begin immediately.
 
 In **split schedules**, each FMS process gets its own native part and schedule at download. For
-example, FMS process 2 runs as **Mazak process 1** on its own schedule. Each row starts with zero
-ready material. An integration can follow the pieces through a queue or basket and set Material when
-they become available to the owning cell. For a live schedule, the translator matches the CSV's full
-native part name to the schedule and reads its comment to identify the job and FMS process.
+example, FMS process 2 runs as **Mazak process 1** on its own schedule. Each process requires an
+explicit fixture and positive subgroup in the job. Each row starts with zero ready material. An
+integration can follow the pieces through a queue or basket and set Material when they become
+available to the owning cell. Without an input queue, a later split process needs a resolver to
+identify the pieces delivered by the handoff. The translator matches the CSV's full native part name
+to the live schedule and reads its comment to identify the job and FMS process.
 [Schedule construction](sync/BuildMazakSchedules.cs) · [Log translation](sync/LogTranslation.cs)
 
-## What one load station visit reports
+## Material tracking model
 
-Mazak loads and unloads the **entire set for one process on one fixture**. Suppose a pallet carries
-fixture A holding three pieces and fixture B holding two. Unloading both produces two unload-end
-records, one with quantity three and one with quantity two. If A holds A1, A2 and A3, all three
-leave in A's transfer. A controller simulation for this fixture must report the three-piece unload
-even when Insight has lost track of one serial. A visit can also unload one set and load another.
+A completed load station visit sets the boundary between pallet cycles. Insight assumes every piece
+that arrived on the pallet participates in an unload, including pieces transferred directly to
+another process. The loads establish the next cycle's assignments. Subgroups distinguish positions
+within that shared cycle, so Insight can reconstruct the whole pallet from its current cycle.
 
-Each end CSV supplies the full native part name, native process, `FixedQuantity`, pallet and
-station. The installed part-process definition supplies the fixture. Insight associates the serials
-using its queue and pallet history or an integration's exact load/unload resolver. A missing receipt
-can leave the identities uncertain even when Mazak reported the physical transfer.
+The face identifies the same physical subgroup in load, machining and unload records. Split
+schedules use the installed fixture subgroup. Combined schedules keep the native process as the face
+for compatibility. When both schedule types share a pallet, their face numbers must distinguish the
+subgroups. When upgrading from earlier split face numbering, drain those pallets and let the old
+service process their final CSVs before switching.
 
-The reader groups related end records for a pallet visit so elapsed time can be distributed across
-the operations. It leaves a trailing group pending while more CSVs may still arrive. Each record in
-the group describes one whole-set transfer and corresponds to one Insight load or unload event. The
-filename identifies the event within the controller that emitted it. [CSV reader](db/LogCSV.cs) ·
-[Visit translation](sync/LogTranslation.cs)
+The filename is the unit of ingestion progress. Once Insight records a file's event, it can
+acknowledge that file and all earlier filenames. This assumes one event per file and publication in
+filename order. Mazak publishes the face CSVs at visit completion, and individual files can become
+visible at slightly different times.
+
+By default, a later event closes the trailing visit. Mazak prioritizes clearing the load station, so
+an idle cart usually starts moving the pallet within a few seconds. When the cart is busy, its next
+dropoff can close the visit even if it involves another pallet. The optional quiet interval lets a
+completed batch settle during idle time. Choose it to cover the delays observed in batch publication
+at that station.
+
+Physical activity and credited job production are separate measurements. When Mazak confirms the
+route and quantity, Insight can track the pieces under unidentified IDs. They consume machine time
+and require quarantine. The integration owns that routing, including through intermediate baskets.
+
+| Measurement                    | What it represents                                                                     |
+| ------------------------------ | -------------------------------------------------------------------------------------- |
+| Native Mazak completion counts | Controller schedule execution. Mazak's `ActiveJob.Completed` can include these counts. |
+| Completed Parts                | Logged unload activity for pieces with material IDs, including unidentified pieces.    |
+| `GetJobProductionSummary`      | Credited job production. Unidentified IDs are excluded for their lifetime.             |
+
+Integrations can compare `GetJobProductionSummary` with planned demand to determine remaining work.
+
+## FMS Insight owns forward progress
+
+Mazak reports what physically happened. The resolver supplies evidence about identities and
+transfers, and Insight decides what to record. Where an external system owns identity, ordinary
+selection can consume unrelated queued material and attach machining history to the wrong serial.
+Waiting for integration support can interrupt production. Insight records a discrepancy when it
+cannot safely account for a visit and continues ingesting later CSVs.
+
+Discrepancies are durable audit records. Current-status alarms project the uncertainty that still
+affects pallet assignments. A known-subgroup alarm stays active until a later recorded load
+establishes its assignment. An unknown-subgroup discrepancy applies to observed or requested
+subgroups. An empty pallet can therefore have no current alarm while its audit record remains.
+Insight can record an unload without identities when the same visit establishes a verified
+replacement on that subgroup.
+
+The integration owns its evidence sources and reports unavailable evidence as a resolution failure
+so ingestion can continue. If Insight's own repository cannot record a visit or its discrepancy,
+Insight stops the pass and retries from the committed CSV watermark, including after restart. The
+watermark keeps committed visits from being replayed. Legacy material selection commits preparation
+separately, so a retry can leave unused IDs, serial allocations, or preparatory assignments.
 
 ## Schedule quantity and rework
 

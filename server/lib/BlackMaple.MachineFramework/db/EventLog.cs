@@ -362,7 +362,13 @@ namespace BlackMaple.MachineFramework
       }
     }
 
-    public LogEntry MostRecentLogEntryForForeignID(string foreignID)
+    public LogEntry MostRecentLogEntryForForeignID(string foreignID) =>
+      ReadLogEntriesForForeignID(foreignID, mostRecentOnly: true).FirstOrDefault();
+
+    public ImmutableList<LogEntry> GetLogEntriesForForeignID(string foreignID) =>
+      ReadLogEntriesForForeignID(foreignID, mostRecentOnly: false).ToImmutableList();
+
+    private IEnumerable<LogEntry> ReadLogEntriesForForeignID(string foreignID, bool mostRecentOnly)
     {
       using (var trans = _connection.BeginTransaction())
       using (var cmd = _connection.CreateCommand())
@@ -370,13 +376,13 @@ namespace BlackMaple.MachineFramework
         cmd.Transaction = trans;
         cmd.CommandText =
           "SELECT Counter, Pallet, StationLoc, StationNum, Program, Start, TimeUTC, Result, EndOfRoute, Elapsed, ActiveTime, StationName, ForeignID "
-          + " FROM stations WHERE ForeignID = $foreign ORDER BY Counter DESC LIMIT 1";
+          + " FROM stations WHERE ForeignID = $foreign ORDER BY Counter DESC"
+          + (mostRecentOnly ? " LIMIT 1" : "");
         cmd.Parameters.Add("foreign", SqliteType.Text).Value = foreignID;
 
-        using (var reader = cmd.ExecuteReader())
-        {
-          return LoadLog(reader, trans).FirstOrDefault();
-        }
+        using var reader = cmd.ExecuteReader();
+        foreach (var entry in LoadLog(reader, trans))
+          yield return entry;
       }
     }
 
@@ -540,7 +546,7 @@ namespace BlackMaple.MachineFramework
       using var cmd = _connection.CreateCommand();
       cmd.Transaction = trans;
       cmd.CommandText =
-        "SELECT s.StationLoc, s.TimeUTC, s.Result, sm.MaterialID, sm.Process, mp.Path "
+        "SELECT s.StationLoc, s.TimeUTC, s.Result, sm.MaterialID, sm.Process, mp.Path, m.Unidentified "
         + "FROM matdetails m "
         + "JOIN stations_mat sm ON sm.MaterialID = m.MaterialID "
         + "JOIN stations s ON s.Counter = sm.Counter "
@@ -564,14 +570,18 @@ namespace BlackMaple.MachineFramework
         var result = reader.GetString(2);
         var materialId = reader.GetInt64(3);
         var process = reader.GetInt32(4);
+        var eligibleForCredit = !reader.GetBoolean(6);
 
         // Actual machining establishes entry even when its preceding LOAD was unavailable.
         // This preserves the existing translator's exact-identity recovery without a synthetic
         // load event or renewed raw demand. A pallet UNLOAD also proves prior entry.
         if (
-          type == LogType.MachineCycle
-          || type == LogType.LoadUnloadCycle && result == "UNLOAD"
-          || result == "LOAD" && (type == LogType.LoadUnloadCycle || process == 1)
+          eligibleForCredit
+          && (
+            type == LogType.MachineCycle
+            || type == LogType.LoadUnloadCycle && result == "UNLOAD"
+            || result == "LOAD" && (type == LogType.LoadUnloadCycle || process == 1)
+          )
         )
           entryIds.Add(materialId);
 
@@ -585,9 +595,12 @@ namespace BlackMaple.MachineFramework
         {
           if (lastUnload == null || time > lastUnload.Value)
             lastUnload = time;
-          var path = reader.IsDBNull(5) ? 1 : reader.GetInt32(5);
-          var key = (Process: process, Path: path);
-          completed[key] = completed.GetValueOrDefault(key) + 1;
+          if (eligibleForCredit)
+          {
+            var path = reader.IsDBNull(5) ? 1 : reader.GetInt32(5);
+            var key = (Process: process, Path: path);
+            completed[key] = completed.GetValueOrDefault(key) + 1;
+          }
         }
       }
 
@@ -694,9 +707,41 @@ namespace BlackMaple.MachineFramework
       }
     }
 
+    public ImmutableList<LogEntry> GetPalletLogEntries(int pallet, LogType type, string result)
+    {
+      using var trans = _connection.BeginTransaction();
+      using var cmd = _connection.CreateCommand();
+      cmd.Transaction = trans;
+      cmd.CommandText =
+        "SELECT Counter, Pallet, StationLoc, StationNum, Program, Start, TimeUTC, Result, EndOfRoute, Elapsed, ActiveTime, StationName, ForeignID "
+        + "FROM stations s WHERE Pallet = $pallet AND Result = $result AND StationLoc = $type AND "
+        + ignoreInvalidEventCondition
+        + " ORDER BY Counter";
+      cmd.Parameters.Add("pallet", SqliteType.Integer).Value = pallet;
+      cmd.Parameters.Add("type", SqliteType.Integer).Value = (int)type;
+      cmd.Parameters.Add("result", SqliteType.Text).Value = result;
+      using var reader = cmd.ExecuteReader();
+      return LoadLog(reader, trans).ToImmutableList();
+    }
+
+    public bool PalletFaceLoadedAfter(int pallet, int face, long counter)
+    {
+      using var cmd = _connection.CreateCommand();
+      cmd.CommandText =
+        "SELECT EXISTS (SELECT 1 FROM stations s "
+        + "WHERE Pallet = $pallet AND Result = 'LOAD' AND StationLoc = $type AND Start = 0 AND s.Counter > $counter AND "
+        + ignoreInvalidEventCondition
+        + " AND EXISTS (SELECT 1 FROM stations_mat m WHERE m.Counter = s.Counter AND m.Face = $face))";
+      cmd.Parameters.Add("pallet", SqliteType.Integer).Value = pallet;
+      cmd.Parameters.Add("face", SqliteType.Integer).Value = face;
+      cmd.Parameters.Add("type", SqliteType.Integer).Value = (int)LogType.LoadUnloadCycle;
+      cmd.Parameters.Add("counter", SqliteType.Integer).Value = counter;
+      return (long)cmd.ExecuteScalar() != 0;
+    }
+
     // Pallets and baskets share the Pallet column. Event numbers 116-128 identify basket
     // history, including retired basket events that load as GeneralMessage.
-    // Loads the current pallet cycle, which is all events from the last Result = "PalletCycle"
+    // Loads the current pallet cycle, which is all events from the last Result = "PalletCycle".
     public List<LogEntry> CurrentPalletLog(int pallet, bool includeLastPalletCycleEvt = false)
     {
       using (var trans = _connection.BeginTransaction())
@@ -1732,6 +1777,16 @@ namespace BlackMaple.MachineFramework
       PalletBasketLoadUnloadCompletion palletBasketCompletion = null
     )
     {
+      if (toLoad?.Any(face => face.UnidentifiedMaterial is not null) == true)
+        throw new ArgumentException(
+          "Unidentified material requires a completed pallet load.",
+          nameof(toLoad)
+        );
+      if (toUnload?.Any(face => face.UnaccountedQuantity.HasValue) == true)
+        throw new ArgumentException(
+          "Unaccounted material requires a completed pallet unload.",
+          nameof(toUnload)
+        );
       ValidatePalletBasketCompletion(palletBasketCompletion, toLoad, toUnload);
       var contentsOperation = PalletBasketContentsOperation(palletBasketCompletion);
       var basketLoads = BasketTransferMaterialPositions<PalletBasketTransfer.LoadOntoBasket>(
@@ -1859,6 +1914,8 @@ namespace BlackMaple.MachineFramework
     {
       if (palletBasketCompletion is null)
         return;
+      ArgumentNullException.ThrowIfNull(palletBasketCompletion.Transfers);
+      ArgumentNullException.ThrowIfNull(palletBasketCompletion.CycleBoundaries);
       if (
         palletBasketCompletion.Transfers.Count == 0
         && palletBasketCompletion.CycleBoundaries.Count == 0
@@ -1880,6 +1937,8 @@ namespace BlackMaple.MachineFramework
       )>();
       foreach (var transfer in palletBasketCompletion.Transfers)
       {
+        ArgumentNullException.ThrowIfNull(transfer);
+        ArgumentNullException.ThrowIfNull(transfer.Material);
         ValidateBasketId(transfer.BasketId);
         if (transfer.Material.Count == 0)
           throw new ArgumentException(
@@ -1896,6 +1955,7 @@ namespace BlackMaple.MachineFramework
             : transferredFromBasketWithProcess;
         foreach (var material in transfer.Material)
         {
+          ArgumentNullException.ThrowIfNull(material);
           if (!target.Add(material.MaterialID))
             throw new ArgumentException(
               $"Material {material.MaterialID} is repeated in basket transfers.",
@@ -1909,7 +1969,14 @@ namespace BlackMaple.MachineFramework
       var ends = new HashSet<int>();
       foreach (var boundary in palletBasketCompletion.CycleBoundaries)
       {
+        ArgumentNullException.ThrowIfNull(boundary);
+        ArgumentNullException.ThrowIfNull(boundary.Material);
         ValidateBasketId(boundary.BasketId);
+        if (boundary.Material.Any(material => material is null))
+          throw new ArgumentException(
+            "Basket cycle material must contain valid material entries.",
+            nameof(palletBasketCompletion)
+          );
         if (
           boundary.Material.Select(material => material.MaterialID).Distinct().Count()
           != boundary.Material.Count
@@ -2249,6 +2316,16 @@ namespace BlackMaple.MachineFramework
       PalletBasketLoadUnloadCompletion palletBasketCompletion = null
     )
     {
+      if (
+        toUnload?.Any(face =>
+          face.UnaccountedQuantity is int quantity
+          && (quantity <= 0 || face.MaterialIDToDestination?.IsEmpty != true)
+        ) == true
+      )
+        throw new ArgumentException(
+          "An unaccounted unload requires a positive quantity and an empty destination map.",
+          nameof(toUnload)
+        );
       ValidatePalletBasketCompletion(palletBasketCompletion, toLoad, toUnload);
       var contentsOperation = PalletBasketContentsOperation(palletBasketCompletion);
       var basketLoads = BasketTransferMaterialPositions<PalletBasketTransfer.LoadOntoBasket>(
@@ -2272,16 +2349,17 @@ namespace BlackMaple.MachineFramework
           ValidateBasketContentsChanges(contentsOperation, basketTransaction);
 
         var logs = new List<LogEntry>();
+        var loadFaces = AllocateUnidentifiedPalletLoads(toLoad, externalQueues, trans);
 
         // calculate total active time and total material count to be able
         // to split the totalElpased up
         var totMatCnt =
-          (toLoad?.Sum(l => l.MaterialIDs.Count) ?? 0)
-          + (toUnload?.Sum(l => l.MaterialIDToDestination.Count) ?? 0);
+          (loadFaces?.Sum(l => l.MaterialIDs.Count) ?? 0)
+          + (toUnload?.Sum(l => l.UnaccountedQuantity ?? l.MaterialIDToDestination.Count) ?? 0);
 
         bool allHaveActive = true;
         TimeSpan totalActive = TimeSpan.Zero;
-        foreach (var l in toLoad ?? [])
+        foreach (var l in loadFaces ?? [])
         {
           if (l.ActiveOperationTime > TimeSpan.Zero)
           {
@@ -2336,7 +2414,7 @@ namespace BlackMaple.MachineFramework
             })
           )
         );
-        if (allUnload.Any())
+        if (allUnload.Any() || toUnload?.Any(u => u.UnaccountedQuantity.HasValue) == true)
         {
           RecordPalletCycleEnd(
             pallet: pallet,
@@ -2349,10 +2427,10 @@ namespace BlackMaple.MachineFramework
 
         RecordExplicitBasketCycleEnds(palletBasketCompletion, lulNum, timeUTC, logs, trans);
 
-        RecordLoadMaterialPaths(toLoad: toLoad, trans: trans);
+        RecordLoadMaterialPaths(toLoad: loadFaces, trans: trans);
 
         var allLoad = (previouslyLoaded ?? []).Concat(
-          (toLoad ?? []).SelectMany(l =>
+          (loadFaces ?? []).SelectMany(l =>
             l.MaterialIDs.Select(mid => new EventLogMaterial()
             {
               MaterialID = mid,
@@ -2374,7 +2452,7 @@ namespace BlackMaple.MachineFramework
         }
 
         RecordLoadEnd(
-          toLoad: toLoad,
+          toLoad: loadFaces,
           lulNum: lulNum,
           pallet: pallet,
           totalElapsed: totalElapsed,
@@ -2409,6 +2487,58 @@ namespace BlackMaple.MachineFramework
       }
 
       return newLogs;
+    }
+
+    private IReadOnlyList<MaterialToLoadOntoFace> AllocateUnidentifiedPalletLoads(
+      IReadOnlyList<MaterialToLoadOntoFace> faces,
+      IReadOnlyDictionary<string, string> externalQueues,
+      IDbTransaction trans
+    ) =>
+      faces?.Any(face => face.UnidentifiedMaterial is not null) == true
+        ? faces
+          .Select(face => AllocateUnidentifiedPalletLoad(face, externalQueues, trans))
+          .ToImmutableList()
+        : faces;
+
+    private MaterialToLoadOntoFace AllocateUnidentifiedPalletLoad(
+      MaterialToLoadOntoFace face,
+      IReadOnlyDictionary<string, string> externalQueues,
+      IDbTransaction trans
+    )
+    {
+      if (face.UnidentifiedMaterial is not { } unidentified)
+        return face;
+      if (string.IsNullOrWhiteSpace(unidentified.QuarantineQueue))
+        throw new ArgumentException("An unidentified load requires a quarantine queue.");
+      if (externalQueues?.ContainsKey(unidentified.QuarantineQueue) == true)
+        throw new ArgumentException(
+          $"An unidentified load requires a local quarantine queue. '{unidentified.QuarantineQueue}' is configured as an external queue."
+        );
+      if (
+        !face.MaterialIDs.IsEmpty
+        || unidentified.Quantity <= 0
+        || string.IsNullOrWhiteSpace(unidentified.JobUnique)
+        || string.IsNullOrWhiteSpace(unidentified.PartName)
+        || face.Process <= 0
+        || face.Process > unidentified.NumProcesses
+        || face.Path is not > 0
+      )
+        throw new ArgumentException("An unidentified load requires a quantity and job route.");
+      return face with
+      {
+        MaterialIDs = Enumerable
+          .Range(0, unidentified.Quantity)
+          .Select(_ =>
+            AllocateMaterialID(
+              trans,
+              unidentified.JobUnique,
+              unidentified.PartName,
+              unidentified.NumProcesses,
+              unidentified: true
+            )
+          )
+          .ToImmutableList(),
+      };
     }
 
     public IEnumerable<LogEntry> RecordBasketStationOperation(
@@ -3072,7 +3202,9 @@ namespace BlackMaple.MachineFramework
         {
           elapsed = TimeSpan.FromSeconds(
             Math.Round(
-              totalElapsed.TotalSeconds * face.MaterialIDToDestination.Count / totMatCnt,
+              totalElapsed.TotalSeconds
+                * (face.UnaccountedQuantity ?? face.MaterialIDToDestination.Count)
+                / totMatCnt,
               1
             )
           );
@@ -3099,6 +3231,13 @@ namespace BlackMaple.MachineFramework
         };
         foreach (var detail in face.AdditionalData ?? ImmutableDictionary<string, string>.Empty)
           unloadLog.ProgramDetails.Add(detail.Key, detail.Value ?? "");
+        if (face.UnaccountedQuantity is int quantity)
+        {
+          unloadLog.ProgramDetails[MaterialToUnloadFromFace.UnaccountedQuantityKey] =
+            quantity.ToString(System.Globalization.CultureInfo.InvariantCulture);
+          unloadLog.ProgramDetails[MaterialToUnloadFromFace.UnaccountedFaceKey] =
+            face.FaceNum.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
         logs.Add(AddLogEntry(trans, unloadLog, face.ForeignID, face.OriginalMessage));
       }
     }
@@ -3274,6 +3413,26 @@ namespace BlackMaple.MachineFramework
         foreach (var detail in face.AdditionalData ?? ImmutableDictionary<string, string>.Empty)
           loadLog.ProgramDetails.Add(detail.Key, detail.Value ?? "");
         logs.Add(AddLogEntry(trans, loadLog, face.ForeignID, face.OriginalMessage));
+        if (face.UnidentifiedMaterial is { } unidentified)
+        {
+          foreach (var material in loadLog.Material)
+            logs.Add(
+              AddLogEntry(
+                trans,
+                QuarantineSignal(
+                  material,
+                  pallet,
+                  unidentified.QuarantineQueue,
+                  operatorName: null,
+                  reason: "Material identity unknown at pallet load",
+                  timeUTC: loadLog.EndTimeUTC,
+                  extraData: null
+                ),
+                null,
+                null
+              )
+            );
+        }
       }
     }
 
@@ -4125,6 +4284,32 @@ namespace BlackMaple.MachineFramework
       string foreignId = null,
       string originalMessage = null,
       ImmutableDictionary<string, string> extraData = null
+    ) =>
+      AddEntryInTransaction(trans =>
+        AddLogEntry(
+          trans,
+          QuarantineSignal(
+            mat,
+            pallet,
+            queue,
+            operatorName,
+            reason,
+            timeUTC ?? DateTime.UtcNow,
+            extraData
+          ),
+          foreignId,
+          originalMessage
+        )
+      );
+
+    private static NewEventLogEntry QuarantineSignal(
+      EventLogMaterial mat,
+      int pallet,
+      string queue,
+      string operatorName,
+      string reason,
+      DateTime timeUTC,
+      ImmutableDictionary<string, string> extraData
     )
     {
       var log = new NewEventLogEntry()
@@ -4136,7 +4321,7 @@ namespace BlackMaple.MachineFramework
         LocationNum = -1,
         Program = "QuarantineAfterUnload",
         StartOfCycle = false,
-        EndTimeUTC = timeUTC ?? DateTime.UtcNow,
+        EndTimeUTC = timeUTC,
         Result = "QuarantineAfterUnload",
       };
 
@@ -4150,7 +4335,7 @@ namespace BlackMaple.MachineFramework
       {
         log.ProgramDetails["note"] = reason;
       }
-      return AddEntryInTransaction(trans => AddLogEntry(trans, log, foreignId, originalMessage));
+      return log;
     }
 
     public LogEntry RecordGeneralMessage(
@@ -4736,18 +4921,25 @@ namespace BlackMaple.MachineFramework
     #endregion
 
     #region Material IDs
-    private long AllocateMaterialID(IDbTransaction trans, string unique, string part, int numProc)
+    private long AllocateMaterialID(
+      IDbTransaction trans,
+      string unique,
+      string part,
+      int numProc,
+      bool unidentified = false
+    )
     {
       using (var cmd = _connection.CreateCommand())
       {
         ((IDbCommand)cmd).Transaction = trans;
         cmd.CommandText =
-          "INSERT INTO matdetails(UniqueStr, PartName, NumProcesses) VALUES ($uniq,$part,$numproc)";
+          "INSERT INTO matdetails(UniqueStr, PartName, NumProcesses, Unidentified) VALUES ($uniq,$part,$numproc,$unidentified)";
         cmd.Parameters.Add("uniq", SqliteType.Text).Value = string.IsNullOrEmpty(unique)
           ? DBNull.Value
           : unique;
         cmd.Parameters.Add("part", SqliteType.Text).Value = part;
         cmd.Parameters.Add("numproc", SqliteType.Integer).Value = numProc;
+        cmd.Parameters.Add("unidentified", SqliteType.Integer).Value = unidentified;
         cmd.ExecuteNonQuery();
 
         cmd.CommandText = "SELECT last_insert_rowid()";
@@ -5152,8 +5344,9 @@ namespace BlackMaple.MachineFramework
         using (var cmd = _connection.CreateCommand())
         {
           cmd.CommandText =
-            "INSERT OR REPLACE INTO matdetails(MaterialID, UniqueStr, PartName, NumProcesses) "
-            + " VALUES ($mid, $uniq, $part, $numproc)";
+            "INSERT OR REPLACE INTO matdetails(MaterialID, UniqueStr, PartName, NumProcesses, Unidentified) "
+            + "VALUES ($mid, $uniq, $part, $numproc, "
+            + "COALESCE((SELECT Unidentified FROM matdetails WHERE MaterialID = $mid), 0))";
           cmd.Parameters.Add("mid", SqliteType.Integer).Value = matID;
           cmd.Parameters.Add("uniq", SqliteType.Text).Value = string.IsNullOrEmpty(unique)
             ? DBNull.Value
@@ -5189,7 +5382,7 @@ namespace BlackMaple.MachineFramework
       {
         ((IDbCommand)cmd).Transaction = trans;
         cmd.CommandText =
-          "SELECT UniqueStr, PartName, NumProcesses, Workorder, Serial FROM matdetails WHERE MaterialID = $mat";
+          "SELECT UniqueStr, PartName, NumProcesses, Workorder, Serial, Unidentified FROM matdetails WHERE MaterialID = $mat";
         cmd.Parameters.Add("mat", SqliteType.Integer).Value = matID;
 
         MaterialDetails ret = null;
@@ -5205,6 +5398,7 @@ namespace BlackMaple.MachineFramework
               NumProcesses = (!reader.IsDBNull(2)) ? reader.GetInt32(2) : 0,
               Workorder = (!reader.IsDBNull(3)) ? reader.GetString(3) : null,
               Serial = (!reader.IsDBNull(4)) ? reader.GetString(4) : null,
+              Unidentified = reader.GetBoolean(5),
             };
           }
         }
@@ -5241,7 +5435,7 @@ namespace BlackMaple.MachineFramework
         ((IDbCommand)cmd).Transaction = trans;
         ((IDbCommand)cmd2).Transaction = trans;
         cmd.CommandText =
-          "SELECT MaterialID, UniqueStr, PartName, NumProcesses, Workorder FROM matdetails WHERE Serial = $ser";
+          "SELECT MaterialID, UniqueStr, PartName, NumProcesses, Workorder, Unidentified FROM matdetails WHERE Serial = $ser";
         cmd.Parameters.Add("ser", SqliteType.Text).Value = serial;
 
         cmd2.CommandText = "SELECT Process, Path FROM mat_path_details WHERE MaterialID = $mat";
@@ -5260,6 +5454,7 @@ namespace BlackMaple.MachineFramework
               NumProcesses = (!reader.IsDBNull(3)) ? reader.GetInt32(3) : 0,
               Workorder = (!reader.IsDBNull(4)) ? reader.GetString(4) : null,
               Serial = serial,
+              Unidentified = reader.GetBoolean(5),
             };
 
             cmd2.Parameters[0].Value = mat.MaterialID;
@@ -5294,7 +5489,7 @@ namespace BlackMaple.MachineFramework
       {
         cmd.Transaction = trans;
         cmd.CommandText =
-          "SELECT MaterialID, UniqueStr, PartName, NumProcesses, Serial FROM matdetails WHERE Workorder IS NOT NULL AND Workorder = $work";
+          "SELECT MaterialID, UniqueStr, PartName, NumProcesses, Serial, Unidentified FROM matdetails WHERE Workorder IS NOT NULL AND Workorder = $work";
         cmd.Parameters.Add("work", SqliteType.Text).Value = workorder;
 
         pathCmd.CommandText = "SELECT Process, Path FROM mat_path_details WHERE MaterialID = $mat";
@@ -5314,6 +5509,7 @@ namespace BlackMaple.MachineFramework
               NumProcesses = (!reader.IsDBNull(3)) ? reader.GetInt32(3) : 0,
               Serial = (!reader.IsDBNull(4)) ? reader.GetString(4) : null,
               Workorder = workorder,
+              Unidentified = reader.GetBoolean(5),
             };
 
             var paths = ImmutableDictionary<int, int>.Empty.ToBuilder();
@@ -5370,7 +5566,7 @@ namespace BlackMaple.MachineFramework
       {
         cmd.Transaction = trans;
         cmd.CommandText =
-          "SELECT MaterialID, PartName, NumProcesses, Serial, Workorder FROM matdetails WHERE UniqueStr = $uniq ORDER BY Workorder, Serial";
+          "SELECT MaterialID, PartName, NumProcesses, Serial, Workorder, Unidentified FROM matdetails WHERE UniqueStr = $uniq ORDER BY Workorder, Serial";
         cmd.Parameters.Add("uniq", SqliteType.Text).Value = jobUnique;
 
         pathCmd.CommandText = "SELECT Process, Path FROM mat_path_details WHERE MaterialID = $mat";
@@ -5390,6 +5586,7 @@ namespace BlackMaple.MachineFramework
               NumProcesses = (!reader.IsDBNull(2)) ? reader.GetInt32(2) : 0,
               Serial = (!reader.IsDBNull(3)) ? reader.GetString(3) : null,
               Workorder = (!reader.IsDBNull(4)) ? reader.GetString(4) : null,
+              Unidentified = reader.GetBoolean(5),
             };
 
             var paths = ImmutableDictionary<int, int>.Empty.ToBuilder();

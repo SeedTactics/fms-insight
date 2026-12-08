@@ -69,6 +69,84 @@ public sealed class JobProductionSummarySpec
       Face = 1,
     };
 
+  [Test]
+  public async Task UnidentifiedMaterialRequiresCompletedLoadAndNeverCountsAsProduction()
+  {
+    using var config = RepositoryConfig.InitializeMemoryDB(null, Guid.NewGuid());
+    using var db = config.OpenConnection();
+    var time = DateTime.UtcNow;
+    var known = db.AllocateMaterialID("job", "part", 2);
+    var face = new MaterialToLoadOntoFace
+    {
+      FaceNum = 1,
+      Process = 2,
+      Path = 1,
+      ActiveOperationTime = TimeSpan.Zero,
+      MaterialIDs = [],
+      AdditionalData = null!,
+      UnidentifiedMaterial = new()
+      {
+        JobUnique = "job",
+        PartName = "part",
+        NumProcesses = 2,
+        Quantity = 2,
+        QuarantineQueue = "quarantine",
+      },
+      ForeignID = "confirmed-load",
+    };
+    var before = db.GetRecentLog(0).ToImmutableList();
+    await Assert
+      .That(() => db.RecordPartialLoadUnload([face], [], 1, 1, TimeSpan.Zero, time, null).ToList())
+      .Throws<ArgumentException>();
+    await Assert.That(db.GetRecentLog(0)).IsEquivalentTo(before);
+    await Assert.That(db.GetMaterialDetails(known + 1)).IsNull();
+
+    var logs = db.RecordLoadUnloadComplete(
+        toLoad: [face],
+        previouslyLoaded: [],
+        toUnload: [],
+        previouslyUnloaded: [],
+        lulNum: 1,
+        pallet: 1,
+        totalElapsed: TimeSpan.Zero,
+        timeUTC: time,
+        externalQueues: null
+      )
+      .ToList();
+    var load = logs.Single(e => e is { LogType: LogType.LoadUnloadCycle, Result: "LOAD" });
+    var ids = load.Material.Select(m => m.MaterialID).ToArray();
+    await Assert.That(ids.Distinct().Count()).IsEqualTo(2);
+    await Assert.That(db.GetMaterialDetails(known).Unidentified).IsFalse();
+    foreach (var id in ids)
+    {
+      await Assert.That(db.GetMaterialDetails(id).Unidentified).IsTrue();
+      db.CreateMaterialID(id, "updated-job", "updated-part", 2);
+      await Assert.That(db.GetMaterialDetails(id).JobUnique).IsEqualTo("updated-job");
+      db.SetDetailsForMaterialID(id, "job", "part", 2);
+      await Assert.That(db.GetMaterialDetails(id).Unidentified).IsTrue();
+    }
+    await Assert
+      .That(db.GetMaterialForJobUnique("job").Where(m => m.Unidentified).Select(m => m.MaterialID))
+      .IsEquivalentTo(ids);
+    await Assert
+      .That(
+        logs.Where(e => e.LogType == LogType.SignalQuarantine && e.LocationName == "quarantine")
+          .Select(e => e.Material.Single().MaterialID)
+      )
+      .IsEquivalentTo(ids);
+    PalletUnload(db, ids, 2, time.AddMinutes(5));
+    var unidentifiedOnly = db.GetJobProductionSummary("job");
+    await Assert.That(unidentifiedOnly.AutomationEntryMaterialIds).IsEmpty();
+    await Assert.That(unidentifiedOnly.Completed).IsEmpty();
+    await Assert.That(unidentifiedOnly.LastUnloadTime).IsEqualTo(time.AddMinutes(5));
+    await Assert.That(unidentifiedOnly.LastLoadUnloadTime).IsEqualTo(time.AddMinutes(5));
+    PalletLoad(db, [known], 2, time.AddMinutes(6));
+    PalletUnload(db, [known], 2, time.AddMinutes(10));
+    var summary = db.GetJobProductionSummary("job");
+    await Assert.That(summary.AutomationEntryMaterialIds).IsEquivalentTo([known]);
+    await Assert.That(summary.Completed[(2, 1)]).IsEqualTo(1);
+  }
+
   private static void PalletLoad(IRepository db, long[] ids, int process, DateTime time) =>
     db.RecordLoadUnloadComplete(
         toLoad:

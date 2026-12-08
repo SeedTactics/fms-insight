@@ -6090,6 +6090,7 @@ export class MaterialDetails implements IMaterialDetails {
   numProcesses?: number;
   workorder?: string | undefined;
   serial?: string | undefined;
+  unidentified?: boolean;
   paths?: { [key: string]: number } | undefined;
 
   constructor(data?: IMaterialDetails) {
@@ -6108,6 +6109,7 @@ export class MaterialDetails implements IMaterialDetails {
       this.numProcesses = _data["NumProcesses"];
       this.workorder = _data["Workorder"];
       this.serial = _data["Serial"];
+      this.unidentified = _data["Unidentified"];
       if (_data["Paths"]) {
         this.paths = {} as any;
         for (let key in _data["Paths"]) {
@@ -6132,6 +6134,7 @@ export class MaterialDetails implements IMaterialDetails {
     data["NumProcesses"] = this.numProcesses;
     data["Workorder"] = this.workorder;
     data["Serial"] = this.serial;
+    data["Unidentified"] = this.unidentified;
     if (this.paths) {
       data["Paths"] = {};
       for (let key in this.paths) {
@@ -6149,6 +6152,7 @@ export interface IMaterialDetails {
   numProcesses?: number;
   workorder?: string | undefined;
   serial?: string | undefined;
+  unidentified?: boolean;
   paths?: { [key: string]: number } | undefined;
 }
 
