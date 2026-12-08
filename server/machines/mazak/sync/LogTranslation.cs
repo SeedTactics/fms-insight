@@ -278,15 +278,21 @@ namespace MazakMachineInterface
           var requiresResolution = records.Any(entry =>
             RequiresExactResolution(mazakConfig, entry)
           );
-          var mappedStation = HasMappedLoadStation(mazakConfig, records[0]);
-          if (!mappedStation && !requiresResolution)
+          var invalidReason =
+            !HasMappedLoadStation(mazakConfig, records[0]) ? "Unmapped load station in the visit."
+            : records.Any(entry => entry.FixedQuantity <= 0)
+              ? "Every transfer in the visit requires a positive quantity."
+            : null;
+          if (invalidReason is not null && !requiresResolution)
           {
-            Log.Error("Unmapped load station in Mazak visit {ForeignId}", records[0].ForeignID);
+            Log.Error(
+              "Invalid Mazak visit {ForeignId}: {Reason}",
+              records[0].ForeignID,
+              invalidReason
+            );
             continue;
           }
-          var reason = mappedStation
-            ? HandleLoadEnd(records, requiresResolution)
-            : "Unmapped load station in the visit.";
+          var reason = invalidReason ?? HandleLoadEnd(records, requiresResolution);
           if (reason is not null)
           {
             var transfer = records.FirstOrDefault(e => RequiresExactResolution(mazakConfig, e))

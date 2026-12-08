@@ -1935,6 +1935,36 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ZeroQuantityVisitDoesNotBlockTheNextCsv(bool exact)
+    {
+      AddTestJob("owned-job", "owned-part", [Process()]);
+      var time = DateTime.UtcNow.AddHours(-1);
+      var load = LoadEndEvent(time, "owned-part", quantity: 0) with { ForeignID = "LG002" };
+      var later = FollowingEvent(time, pallet: 2);
+      if (exact)
+        mazakCfg = mazakCfg with
+        {
+          ExactLoadUnloadStations = [1],
+          ResolveLoadUnloadTransaction = (_, _) =>
+            throw new InvalidOperationException(
+              "Invalid transfers should be rejected before resolution."
+            ),
+        };
+
+      var result = TranslateChunk(load, later);
+
+      await Assert.That(jobLog.GetMaterialForJobUnique("owned-job")).IsEmpty();
+      await Assert.That(raisedByEvent).IsEquivalentTo([later]);
+      await Assert.That(jobLog.MaxForeignIDInRange("LG", "LH")).IsEqualTo(later.ForeignID);
+      if (exact)
+        await Assert.That(result.UnaccountedVisits.Single().Reason).Contains("positive quantity");
+      else
+        await Assert.That(jobLog.GetLogEntriesForForeignID(load.ForeignID)).IsEmpty();
+    }
+
+    [Test]
     public async Task ExactTransferWithMissingNativePalletLeavesQueuedMaterialAndContinues()
     {
       AddTestJob("owned-job", "owned-part", [Process(inputQueue: "thequeue")]);
