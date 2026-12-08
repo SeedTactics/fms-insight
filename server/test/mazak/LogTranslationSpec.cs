@@ -1869,7 +1869,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
         if (!notificationFailed)
         {
           notificationFailed = true;
-          throw new InvalidOperationException("Post-commit notification failure");
+          throw new ArgumentException("Post-commit notification failure");
         }
       };
       TranslateChunk(load, FollowingEvent(load.TimeUTC) with { ForeignID = "LG009" });
@@ -2131,7 +2131,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
           if (!notified)
           {
             notified = true;
-            throw new InvalidOperationException("Notification failed after the turnover committed");
+            throw new ArgumentException("Notification failed after the turnover committed");
           }
         };
       var turnover = TranslateChunk(unload, load, movement);
@@ -2259,6 +2259,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
     [Arguments("transfer")]
     [Arguments("discrepancy")]
     [Arguments("notification")]
+    [Arguments("notification-receipt")]
     public async Task RepositoryFailureRetriesInCsvOrderAfterRestart(string failure)
     {
       AddTestJob("owned-job", "owned-part", [Process()]);
@@ -2291,11 +2292,15 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
           };
         },
       };
-      if (failure == "notification")
+      var notificationFails = failure is "notification" or "notification-receipt";
+      if (notificationFails)
         _repoCfg.NewLogEntry += (entry, _, _) =>
         {
-          if (failing && entry.ForeignID == load.ForeignID)
-            throw new InvalidOperationException("Notification failed after commit");
+          if (!failing || entry.ForeignID != load.ForeignID)
+            return;
+          if (failure == "notification-receipt")
+            throw new ArgumentException("Notification failed after commit");
+          throw new InvalidOperationException("Notification failed after commit");
         };
       var repository = FaultRepository.Wrap(jobLog, (method, _) =>
         failing
@@ -2329,12 +2334,17 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
 
       using (var sync = new MazakSync(native, settings, mazakCfg))
       {
-        await Assert
-          .That(() => sync.CalculateCellState(repository))
-          .Throws<Microsoft.Data.Sqlite.SqliteException>();
+        if (failure == "notification")
+          await Assert
+            .That(() => sync.CalculateCellState(repository))
+            .Throws<InvalidOperationException>();
+        else
+          await Assert
+            .That(() => sync.CalculateCellState(repository))
+            .Throws<Microsoft.Data.Sqlite.SqliteException>();
         await Assert
           .That(sync.CaptureLogWatermark(jobLog))
-          .IsEqualTo(failure == "notification" ? load.ForeignID : initial.ForeignID);
+          .IsEqualTo(notificationFails ? load.ForeignID : initial.ForeignID);
         await Assert.That(jobLog.MostRecentLogEntryForForeignID(later.ForeignID)).IsNull();
         native.DidNotReceiveWithAnyArgs().DeleteLogs("");
       }
@@ -2455,7 +2465,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
         if (!threw)
         {
           threw = true;
-          throw new InvalidOperationException("Post-commit notification failure");
+          throw new ArgumentException("Post-commit notification failure");
         }
       };
       var time = DateTime.UtcNow.AddHours(-1);
@@ -2574,9 +2584,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
           if (!notificationThrew)
           {
             notificationThrew = true;
-            throw new InvalidOperationException(
-              "Mixed transaction committed before notification failed"
-            );
+            throw new ArgumentException("Mixed transaction committed before notification failed");
           }
         };
       TranslateChunk(
@@ -3141,7 +3149,7 @@ namespace BlackMaple.FMSInsight.Mazak.Tests
         if (notificationFailure && !notificationThrew)
         {
           notificationThrew = true;
-          throw new InvalidOperationException("Committed basket return notification failure");
+          throw new ArgumentException("Committed basket return notification failure");
         }
       };
       TranslateChunk(

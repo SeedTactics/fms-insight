@@ -307,18 +307,6 @@ namespace MazakMachineInterface
             unaccounted.Add(visit);
             continue;
           }
-          try
-          {
-            onMazakLog(e);
-          }
-          catch (Exception ex)
-          {
-            Log.Error(
-              ex,
-              "Notification failed after translating Mazak load/unload {ForeignId}",
-              records[0].ForeignID
-            );
-          }
         }
         else if (e.NonLulEndEvt != null)
         {
@@ -336,18 +324,19 @@ namespace MazakMachineInterface
             Log.Error(ex, "Invalid Mazak event {ForeignId}", e.NonLulEndEvt.ForeignID);
             continue;
           }
-          try
-          {
-            onMazakLog(e);
-          }
-          catch (Exception ex)
-          {
-            Log.Error(
-              ex,
-              "Notification failed after translating Mazak event {ForeignId}",
-              e.NonLulEndEvt.ForeignID
-            );
-          }
+        }
+
+        try
+        {
+          onMazakLog(e);
+        }
+        catch (Exception ex)
+        {
+          Log.Error(
+            ex,
+            "Notification failed after translating Mazak event {ForeignId}",
+            e.LulEndChunk?[0].ForeignID ?? e.NonLulEndEvt?.ForeignID
+          );
         }
       }
 
@@ -369,13 +358,8 @@ namespace MazakMachineInterface
       if (requiresResolution && es[0].Pallet <= 0)
         return "An exact load or unload requires a valid native pallet number.";
       int pallet = mazakConfig.TranslatePalletNumber(es[0].Pallet);
-      var current =
-        pallet > 0 ? repo.CurrentPalletLog(pallet, includeLastPalletCycleEvt: true) : [];
-      if (current.Count > 0 && current[0].LogType == LogType.PalletCycle)
-        current.RemoveAt(0);
       int loadStation = mazakConfig.TranslateLoadStationNumber(es[0].StationNumber);
-      var filtered = MazakMaterialHistory.WithoutStalePalletMaterial(current);
-      var cycle = filtered as List<MWI.LogEntry> ?? filtered.ToList();
+      var cycle = ReadPalletHistory(pallet);
       var unknownFaces = MazakMaterialHistory.UnaccountedFaces(
         repo,
         pallet,
@@ -447,7 +431,7 @@ namespace MazakMachineInterface
           RecordLoadUnload(exactLoads, exactUnloads, basketCompletion);
           return null;
         }
-        catch (Exception ex) when (ex is not SqliteException)
+        catch (Exception ex) when (ex is ArgumentException or ConflictRequestException)
         {
           // Repository notifications run after commit. A failed receipt read escapes to the
           // next poll, which can distinguish rollback from commit using the watermark.
@@ -464,8 +448,6 @@ namespace MazakMachineInterface
             )
           )
             return null;
-          if (ex is not (ArgumentException or ConflictRequestException))
-            throw;
           if (requiresResolution)
             return ex.Message;
           Log.Error(
