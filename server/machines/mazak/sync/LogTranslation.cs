@@ -43,6 +43,7 @@ namespace MazakMachineInterface
   public class LogTranslation
   {
     private const string ToolSnapshotUnavailableKey = "MazakToolSnapshotUnavailable";
+    private const string NoVerifiedTransfer = "No verified material was supplied for the transfer.";
     private readonly IRepository repo;
     private readonly MazakAllDataAndLogs mazakData;
     private readonly string machGroupName;
@@ -382,123 +383,174 @@ namespace MazakMachineInterface
         unknownFaces.ContainsKey(e.Process)
         || (e.Code == LogCode.LoadEnd && e.Process > 1 && unknownFaces.ContainsKey(e.Process - 1))
       );
-      ImmutableList<MaterialToLoadOntoFace> exactLoads = null;
-      ImmutableList<MaterialToUnloadFromFace> exactUnloads = null;
-      PalletBasketLoadUnloadCompletion basketCompletion = null;
 
       if (mazakConfig.ResolveLoadUnloadTransaction is { } resolve)
       {
-        // Context and validation only read facts. Ordinary material selection below may allocate
-        // material and write paths, so it must run only after choosing the fallback path.
-        try
-        {
-          var context = LoadUnloadContext(
-            es,
-            cycle,
-            pallet,
-            loadStation,
-            unknownFaces.Keys.ToImmutableHashSet()
-          );
-          var resolution = resolve(repo, context);
-          if (resolution is MazakLoadUnloadResolution.Resolved exact)
-          {
-            requiresResolution |=
-              exact.MaterialForLoads?.Values.Any(load => load?.TrackUnidentifiedMaterial == true)
-                == true
-              || exact.MaterialForUnloads?.Values.Any(unload => unload?.MaterialUnaccounted == true)
-                == true;
-            (exactLoads, exactUnloads) = BuildResolvedLoadUnload(context, exact, cycle);
-            basketCompletion = exact.BasketCompletion;
-          }
-          else if (resolution is not MazakLoadUnloadResolution.NotApplicable)
-          {
-            var reason = (resolution as MazakLoadUnloadResolution.UnableToResolve)?.Reason
-              ?? "Missing resolution";
-            if (requiresResolution)
-              return reason;
-            Log.Error(
-              "Unable to resolve exact Mazak L/U {ForeignId}: {Reason}. Using ordinary translation.",
-              es[0].ForeignID,
-              reason
-            );
-          }
-        }
-        catch (Exception ex) when (ex is not SqliteException)
-        {
-          if (requiresResolution)
-            return ex.Message;
-          Log.Error(
-            ex,
-            "Unable to resolve exact Mazak L/U {ForeignId}. Using ordinary translation.",
-            es[0].ForeignID
-          );
-        }
-      }
-
-      if (exactLoads != null)
-      {
-        try
-        {
-          RecordLoadUnload(exactLoads, exactUnloads, basketCompletion);
-          return null;
-        }
-        catch (Exception ex) when (ex is ArgumentException or ConflictRequestException)
-        {
-          // Repository notifications run after commit. A failed receipt read escapes to the
-          // next poll, which can distinguish rollback from commit using the watermark.
-          if (
-            es.All(transfer =>
-              repo.GetLogEntriesForForeignID(transfer.ForeignID)
-                .Any(receipt =>
-                  receipt is { LogType: LogType.LoadUnloadCycle, StartOfCycle: false }
-                  && receipt.ForeignID == transfer.ForeignID
-                  && receipt.Pallet == pallet
-                  && receipt.LocationNum == loadStation
-                  && receipt.Result == (transfer.Code == LogCode.LoadEnd ? "LOAD" : "UNLOAD")
-                )
-            )
-          )
-            return null;
-          if (requiresResolution)
-            return ex.Message;
-          Log.Error(
-            ex,
-            "Exact Mazak L/U {ForeignId} did not commit. Using ordinary translation.",
-            es[0].ForeignID
-          );
-        }
-      }
-
-      if (requiresResolution)
-        return "No verified material was supplied for the transfer.";
-      RecordLoadUnload(FindMatToLoad(es, cycle), FindMatToUnload(es, cycle), null);
-      return null;
-
-      void RecordLoadUnload(
-        IReadOnlyList<MaterialToLoadOntoFace> loads,
-        IReadOnlyList<MaterialToUnloadFromFace> unloads,
-        PalletBasketLoadUnloadCompletion baskets
-      )
-      {
-        repo.RecordLoadUnloadComplete(
-          toLoad: loads,
-          previouslyLoaded: null,
-          toUnload: unloads,
-          previouslyUnloaded: null,
-          pallet: pallet,
-          lulNum: loadStation,
-          totalElapsed: CalculateElapsed(
-            es[0].TimeUTC,
-            LogType.LoadUnloadCycle,
-            cycle,
-            loadStation
-          ),
-          timeUTC: es[0].TimeUTC,
-          externalQueues: fmsSettings.ExternalQueues,
-          palletBasketCompletion: baskets
+        var result = HandleLoadEndFromResolver(
+          resolve,
+          es,
+          cycle,
+          pallet,
+          loadStation,
+          unknownFaces.Keys.ToImmutableHashSet(),
+          requiresResolution
         );
+        if (result.Handled)
+          return result.DiscrepancyReason;
+      }
+      else if (requiresResolution)
+      {
+        return NoVerifiedTransfer;
+      }
+
+      HandleLoadEndUsingMaterialLog(es, cycle, pallet, loadStation);
+      return null;
+    }
+
+    private readonly record struct ResolverOutcome(bool Handled, string DiscrepancyReason)
+    {
+      public static ResolverOutcome Recorded => new(true, null);
+      public static ResolverOutcome UseMaterialLog => new(false, null);
+
+      public static ResolverOutcome Unaccounted(string reason) => new(true, reason);
+    }
+
+    private ResolverOutcome HandleLoadEndFromResolver(
+      Func<IRepository, MazakLoadUnloadContext, MazakLoadUnloadResolution> resolve,
+      IReadOnlyList<LogEntry> es,
+      List<MWI.LogEntry> cycle,
+      int pallet,
+      int loadStation,
+      ImmutableHashSet<int> unknownFaces,
+      bool requiresResolution
+    )
+    {
+      MazakLoadUnloadResolution.Resolved exact;
+      ImmutableList<MaterialToLoadOntoFace> loads;
+      ImmutableList<MaterialToUnloadFromFace> unloads;
+
+      // Resolution and validation are read-only. Material selection can write only after fallback.
+      try
+      {
+        var context = LoadUnloadContext(es, cycle, pallet, loadStation, unknownFaces);
+        var resolution = resolve(repo, context);
+        if (resolution is not MazakLoadUnloadResolution.Resolved resolved)
+        {
+          if (resolution is MazakLoadUnloadResolution.NotApplicable)
+            return requiresResolution
+              ? ResolverOutcome.Unaccounted(NoVerifiedTransfer)
+              : ResolverOutcome.UseMaterialLog;
+
+          var reason = (resolution as MazakLoadUnloadResolution.UnableToResolve)?.Reason
+            ?? "Missing resolution";
+          if (requiresResolution)
+            return ResolverOutcome.Unaccounted(reason);
+          Log.Error(
+            "Unable to resolve exact Mazak L/U {ForeignId}: {Reason}. Using ordinary translation.",
+            es[0].ForeignID,
+            reason
+          );
+          return ResolverOutcome.UseMaterialLog;
+        }
+
+        exact = resolved;
+        requiresResolution |=
+          exact.MaterialForLoads?.Values.Any(load => load?.TrackUnidentifiedMaterial == true)
+            == true
+          || exact.MaterialForUnloads?.Values.Any(unload => unload?.MaterialUnaccounted == true)
+            == true;
+        (loads, unloads) = BuildResolvedLoadUnload(context, exact, cycle);
+      }
+      catch (Exception ex) when (ex is not SqliteException)
+      {
+        if (requiresResolution)
+          return ResolverOutcome.Unaccounted(ex.Message);
+        Log.Error(
+          ex,
+          "Unable to resolve exact Mazak L/U {ForeignId}. Using ordinary translation.",
+          es[0].ForeignID
+        );
+        return ResolverOutcome.UseMaterialLog;
+      }
+
+      try
+      {
+        RecordLoadUnload(
+          es[0].TimeUTC,
+          cycle,
+          pallet,
+          loadStation,
+          loads,
+          unloads,
+          exact.BasketCompletion
+        );
+        return ResolverOutcome.Recorded;
+      }
+      catch (Exception ex) when (ex is ArgumentException or ConflictRequestException)
+      {
+        // Repository notifications run after commit. A failed receipt read escapes to the
+        // next poll, which can distinguish rollback from commit using the watermark.
+        if (
+          es.All(transfer =>
+            repo.GetLogEntriesForForeignID(transfer.ForeignID)
+              .Any(receipt =>
+                receipt is { LogType: LogType.LoadUnloadCycle, StartOfCycle: false }
+                && receipt.ForeignID == transfer.ForeignID
+                && receipt.Pallet == pallet
+                && receipt.LocationNum == loadStation
+                && receipt.Result == (transfer.Code == LogCode.LoadEnd ? "LOAD" : "UNLOAD")
+              )
+          )
+        )
+          return ResolverOutcome.Recorded;
+        if (requiresResolution)
+          return ResolverOutcome.Unaccounted(ex.Message);
+        Log.Error(
+          ex,
+          "Exact Mazak L/U {ForeignId} did not commit. Using ordinary translation.",
+          es[0].ForeignID
+        );
+        return ResolverOutcome.UseMaterialLog;
       }
     }
+
+    private void HandleLoadEndUsingMaterialLog(
+      IReadOnlyList<LogEntry> es,
+      List<MWI.LogEntry> cycle,
+      int pallet,
+      int loadStation
+    ) =>
+      RecordLoadUnload(
+        es[0].TimeUTC,
+        cycle,
+        pallet,
+        loadStation,
+        FindMatToLoad(es, cycle),
+        FindMatToUnload(es, cycle),
+        baskets: null
+      );
+
+    private void RecordLoadUnload(
+      DateTime timeUTC,
+      List<MWI.LogEntry> cycle,
+      int pallet,
+      int loadStation,
+      IReadOnlyList<MaterialToLoadOntoFace> loads,
+      IReadOnlyList<MaterialToUnloadFromFace> unloads,
+      PalletBasketLoadUnloadCompletion baskets
+    ) =>
+      repo.RecordLoadUnloadComplete(
+        toLoad: loads,
+        previouslyLoaded: null,
+        toUnload: unloads,
+        previouslyUnloaded: null,
+        pallet: pallet,
+        lulNum: loadStation,
+        totalElapsed: CalculateElapsed(timeUTC, LogType.LoadUnloadCycle, cycle, loadStation),
+        timeUTC: timeUTC,
+        externalQueues: fmsSettings.ExternalQueues,
+        palletBasketCompletion: baskets
+      );
 
     private static bool HasMappedLoadStation(MazakConfig config, LogEntry e) =>
       config.LoadStationNumbers is not { } stations
